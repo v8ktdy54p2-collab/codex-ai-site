@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { ChatComposer } from './components/ChatComposer';
 import { ChatThread } from './components/ChatThread';
+import { ConsentModal, type ConsentStep } from './components/ConsentModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { VoiceModeOverlay } from './components/VoiceModeOverlay';
@@ -105,6 +106,16 @@ const STORAGE_SETTINGS_KEY = 'codex_ai_settings_v2';
 const STORAGE_MODEL_KEY = 'codex_ai_model_v3';
 const STORAGE_MEMORIES_KEY = 'codex_ai_memories_v1';
 const SESSION_ROLE_CACHE_KEY = 'codex_ai_role_hint_v1';
+const STORAGE_PRIVACY_CONSENT_KEY = 'codex_ai_privacy_accepted_v1';
+const STORAGE_COOKIE_CONSENT_KEY = 'codex_ai_cookie_accepted_v1';
+
+function readStoredConsentFlag(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
 
 const DEFAULT_SETTINGS: ChatSettings = {
   systemPrompt: '',
@@ -352,6 +363,79 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [voiceModeOpen, setVoiceModeOpen] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+
+  const [privacyAccepted, setPrivacyAccepted] = useState<boolean>(() =>
+    readStoredConsentFlag(STORAGE_PRIVACY_CONSENT_KEY),
+  );
+  const [cookieAccepted, setCookieAccepted] = useState<boolean>(() =>
+    readStoredConsentFlag(STORAGE_COOKIE_CONSENT_KEY),
+  );
+  const [consentModalOpen, setConsentModalOpen] = useState(false);
+  const [consentStep, setConsentStep] = useState<ConsentStep>('privacy');
+  const [composerFocusSignal, setComposerFocusSignal] = useState(0);
+  const privacyAcceptedRef = useRef(privacyAccepted);
+  privacyAcceptedRef.current = privacyAccepted;
+  const cookieAcceptedRef = useRef(cookieAccepted);
+  cookieAcceptedRef.current = cookieAccepted;
+  const pendingConsentActionRef = useRef<(() => void) | null>(null);
+
+  const consentAccepted = privacyAccepted && cookieAccepted;
+
+  const ensureUserConsent = useCallback((deferredAction?: () => void): boolean => {
+    if (privacyAcceptedRef.current && cookieAcceptedRef.current) {
+      return true;
+    }
+    if (deferredAction) {
+      pendingConsentActionRef.current = deferredAction;
+    }
+    setConsentStep(privacyAcceptedRef.current ? 'cookies' : 'privacy');
+    setConsentModalOpen(true);
+    return false;
+  }, []);
+
+  const handleAcceptPrivacy = useCallback(() => {
+    privacyAcceptedRef.current = true;
+    setPrivacyAccepted(true);
+    try {
+      localStorage.setItem(STORAGE_PRIVACY_CONSENT_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+    setConsentStep('cookies');
+  }, []);
+
+  const handleAcceptCookies = useCallback(() => {
+    cookieAcceptedRef.current = true;
+    setCookieAccepted(true);
+    try {
+      localStorage.setItem(STORAGE_COOKIE_CONSENT_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      document.cookie = 'codex_ai_cookie_consent=1; Path=/; Max-Age=31536000; SameSite=Lax';
+    } catch {
+      // ignore cookie errors
+    }
+    setConsentModalOpen(false);
+    const pending = pendingConsentActionRef.current;
+    pendingConsentActionRef.current = null;
+    if (pending) {
+      pending();
+    } else {
+      setComposerFocusSignal((n) => n + 1);
+    }
+  }, []);
+
+  const handleCloseConsentModal = useCallback(() => {
+    pendingConsentActionRef.current = null;
+    setConsentModalOpen(false);
+  }, []);
+
+  const handleOpenConsentInfo = useCallback(() => {
+    setConsentStep('privacy');
+    setConsentModalOpen(true);
+  }, []);
 
   const [user, setUser] = useState<User | null>(null);
   const [userRole, setUserRole] = useState<UserRole>('user');
@@ -1138,6 +1222,7 @@ export default function App() {
 
   const handleAddFiles = useCallback(
     (fileList: FileList | File[]) => {
+      if (!ensureUserConsent()) return;
       setAttachmentError(null);
       const incoming = Array.from(fileList);
       if (incoming.length === 0) return;
@@ -1185,7 +1270,7 @@ export default function App() {
         setPendingAttachments((prev) => [...prev, ...nextToAdd]);
       }
     },
-    [pendingAttachments.length],
+    [pendingAttachments.length, ensureUserConsent],
   );
 
   const handleRemoveAttachment = useCallback((id: string) => {
@@ -1680,6 +1765,7 @@ export default function App() {
 
   const sendMessage = useCallback(
     async (rawText: string) => {
+      if (!ensureUserConsent()) return;
       const text = rawText.trim();
       const currentPending = [...pendingAttachments];
       if ((!text && currentPending.length === 0) || isStreaming) return;
@@ -1881,6 +1967,7 @@ export default function App() {
       flushLocalStorage,
       user,
       hydrateUnloadedCloudConversations,
+      ensureUserConsent,
     ],
   );
 
@@ -1950,6 +2037,7 @@ export default function App() {
 
   const handleEditMessage = useCallback(
     async (messageId: string, newContent: string) => {
+      if (!ensureUserConsent()) return;
       if (!activeConversation || isStreaming) return;
       const idx = activeConversation.messages.findIndex((m) => m.id === messageId);
       if (idx === -1) return;
@@ -2002,17 +2090,27 @@ export default function App() {
         normalizeModelId(activeConversation.model),
       );
     },
-    [activeConversation, isStreaming, streamAssistantReply, flushLocalStorage, user],
+    [activeConversation, isStreaming, streamAssistantReply, flushLocalStorage, user, ensureUserConsent],
   );
 
   const handleOpenVoiceMode = useCallback(() => {
+    if (!ensureUserConsent(() => {
+      if (isStreamingRef.current) {
+        handleStopStreaming();
+      }
+      stopAllTtsPlayback();
+      void unlockVoiceAudioOutput(true);
+      setVoiceModeOpen(true);
+    })) {
+      return;
+    }
     if (isStreamingRef.current) {
       handleStopStreaming();
     }
     stopAllTtsPlayback();
     void unlockVoiceAudioOutput(true);
     setVoiceModeOpen(true);
-  }, [handleStopStreaming]);
+  }, [handleStopStreaming, ensureUserConsent]);
 
   const executeVoiceTurn = useCallback(
     async ({
@@ -3263,7 +3361,10 @@ export default function App() {
           isStandalone={isStandaloneFullScreen}
           voiceName={normalizeVoiceName(settings.voiceName)}
           voiceOutputEnabled={settings.voiceOutputEnabled !== false}
-          onSelectStarter={(prompt) => void sendMessage(prompt)}
+          onSelectStarter={(prompt) => {
+            if (!ensureUserConsent(() => void sendMessage(prompt))) return;
+            void sendMessage(prompt);
+          }}
           onRegenerate={() => void handleRegenerate()}
           onEditMessage={(id, content) => void handleEditMessage(id, content)}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -3285,6 +3386,10 @@ export default function App() {
           voiceOutputEnabled={settings.voiceOutputEnabled !== false}
           onOpenVoiceMode={handleOpenVoiceMode}
           isStandalone={isStandaloneFullScreen}
+          consentAccepted={consentAccepted}
+          onRequireConsent={() => ensureUserConsent()}
+          onOpenConsentInfo={handleOpenConsentInfo}
+          focusSignal={composerFocusSignal}
         />
       </main>
 
@@ -3315,6 +3420,16 @@ export default function App() {
         onExecuteVoiceTurn={executeVoiceTurn}
         onExecuteVoiceAudioTurn={executeVoiceAudioTurn}
         onOpenVoiceSettings={() => setSettingsOpen(true)}
+      />
+
+      <ConsentModal
+        isOpen={consentModalOpen}
+        step={consentStep}
+        alreadyAccepted={consentAccepted}
+        onAcceptPrivacy={handleAcceptPrivacy}
+        onAcceptCookies={handleAcceptCookies}
+        onBackToPrivacy={() => setConsentStep('privacy')}
+        onClose={handleCloseConsentModal}
       />
       </div>
     </MotionConfig>

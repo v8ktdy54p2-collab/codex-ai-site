@@ -38,6 +38,10 @@ interface ChatComposerProps {
   onOpenVoiceMode?: () => void;
   disabled?: boolean;
   isStandalone?: boolean;
+  consentAccepted?: boolean;
+  onRequireConsent?: () => boolean;
+  onOpenConsentInfo?: () => void;
+  focusSignal?: number;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -150,6 +154,10 @@ export function ChatComposer({
   onOpenVoiceMode,
   disabled = false,
   isStandalone = false,
+  consentAccepted = true,
+  onRequireConsent,
+  onOpenConsentInfo,
+  focusSignal = 0,
 }: ChatComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -184,6 +192,25 @@ export function ChatComposer({
     const nextHeight = Math.min(el.scrollHeight, 160);
     el.style.height = `${Math.max(38, nextHeight)}px`;
   }, [value]);
+
+  useEffect(() => {
+    if (focusSignal > 0 && consentAccepted) {
+      const id = window.setTimeout(() => {
+        textareaRef.current?.focus();
+      }, 60);
+      return () => window.clearTimeout(id);
+    }
+    return undefined;
+  }, [focusSignal, consentAccepted]);
+
+  const ensureConsent = useCallback((): boolean => {
+    if (consentAccepted) return true;
+    textareaRef.current?.blur();
+    if (onRequireConsent) {
+      return onRequireConsent();
+    }
+    return false;
+  }, [consentAccepted, onRequireConsent]);
 
   const stopTimer = useCallback(() => {
     if (recordingTimerRef.current !== null) {
@@ -779,6 +806,7 @@ export function ChatComposer({
   }, [voiceInputEnabled, isRecording, stopRecording]);
 
   const handleMicToggle = () => {
+    if (!ensureConsent()) return;
     if (!voiceInputEnabled) {
       setMicError('Голосовой ввод отключён в настройках. Включите его в разделе «Основные».');
       return;
@@ -791,6 +819,7 @@ export function ChatComposer({
   };
 
   const handleEnterVoiceMode = () => {
+    if (!ensureConsent()) return;
     if (!voiceInputEnabled) {
       setMicError(
         'Голосовой ввод отключён в настройках. Включите его в разделе «Основные → Голос и аудио».',
@@ -823,6 +852,11 @@ export function ChatComposer({
     !isTranscribing;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!consentAccepted) {
+      e.preventDefault();
+      ensureConsent();
+      return;
+    }
     const isTouchDevice =
       typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
 
@@ -835,6 +869,10 @@ export function ChatComposer({
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!ensureConsent()) {
+      e.target.value = '';
+      return;
+    }
     if (e.target.files && e.target.files.length > 0) {
       onAddFiles(e.target.files);
     }
@@ -842,6 +880,11 @@ export function ChatComposer({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!consentAccepted) {
+      e.preventDefault();
+      ensureConsent();
+      return;
+    }
     const items = e.clipboardData?.files;
     if (items && items.length > 0) {
       onAddFiles(items);
@@ -850,6 +893,7 @@ export function ChatComposer({
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (!ensureConsent()) return;
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
       onAddFiles(e.dataTransfer.files);
     }
@@ -1049,7 +1093,10 @@ export function ChatComposer({
 
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                if (!ensureConsent()) return;
+                fileInputRef.current?.click();
+              }}
               disabled={isStreaming || attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
               className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
                 isStreaming || attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE
@@ -1066,7 +1113,21 @@ export function ChatComposer({
               ref={textareaRef}
               rows={1}
               value={value}
-              onChange={(e) => onChange(e.target.value)}
+              readOnly={!consentAccepted}
+              onFocus={() => {
+                if (!consentAccepted) {
+                  ensureConsent();
+                }
+              }}
+              onClick={() => {
+                if (!consentAccepted) {
+                  ensureConsent();
+                }
+              }}
+              onChange={(e) => {
+                if (!ensureConsent()) return;
+                onChange(e.target.value);
+              }}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
               placeholder="Спросить Codex AI"
@@ -1150,7 +1211,10 @@ export function ChatComposer({
             ) : (
               <button
                 type="button"
-                onClick={onSend}
+                onClick={() => {
+                  if (!ensureConsent()) return;
+                  onSend();
+                }}
                 disabled={!canSend}
                 className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
                   canSend
@@ -1176,6 +1240,18 @@ export function ChatComposer({
           <span>Поддерживаются фото, видео, PDF, TXT, DOCX и голосовой диалог</span>
           <span aria-hidden="true">·</span>
           <span>Codex AI может ошибаться, проверяйте важные данные</span>
+          {onOpenConsentInfo && (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={onOpenConsentInfo}
+                className="underline decoration-[var(--cx-border-strong)] underline-offset-2 transition-colors hover:text-[var(--cx-text-muted)]"
+              >
+                Политика и Cookie
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>
