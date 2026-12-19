@@ -1,0 +1,500 @@
+{
+  "entities": {
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A user's chat conversation thread in Codex AI.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier of the conversation.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the conversation.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "model": {
+          "type": "string",
+          "description": "Selected Gemini model identifier.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Optional parent project identifier (empty string if unassigned).",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the conversation was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the conversation was last updated."
+        }
+      },
+      "required": ["id", "userId", "title", "model", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "A user workspace project grouping related conversations with shared instructions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier of the project.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the project.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional short description of the project.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "instructions": {
+          "type": "string",
+          "description": "Project-specific system instructions applied to all chats in this project.",
+          "minLength": 0,
+          "maxLength": 4000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was last updated."
+        }
+      },
+      "required": ["id", "userId", "name", "description", "instructions", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single message within a conversation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier of the message.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"],
+          "description": "Author role of the message."
+        },
+        "content": {
+          "type": "string",
+          "description": "Message text content.",
+          "minLength": 0,
+          "maxLength": 32000
+        },
+        "error": {
+          "type": "boolean",
+          "description": "Whether this message represents a recoverable error state."
+        },
+        "model": {
+          "type": "string",
+          "description": "Display label of the model that generated the reply.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "attachmentNames": {
+          "type": "array",
+          "description": "Bounded list of attached file names (up to 5)."
+        },
+        "sources": {
+          "type": "array",
+          "description": "Bounded list of web source citations used to ground the assistant reply (up to 8)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was last updated."
+        }
+      },
+      "required": ["id", "userId", "conversationId", "role", "content", "error", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User workspace preferences and active conversation pointer.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "systemPrompt": {
+          "type": "string",
+          "description": "Custom system instructions.",
+          "minLength": 0,
+          "maxLength": 4000
+        },
+        "thinkingLevel": {
+          "type": "string",
+          "enum": ["LOW", "MEDIUM", "HIGH", "XHIGH"],
+          "description": "Preferred reasoning depth."
+        },
+        "activeConversationId": {
+          "type": "string",
+          "description": "ID of the last active conversation (or empty string).",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "interfaceTheme": {
+          "type": "string",
+          "description": "Selected interface surface theme identifier.",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "accentColor": {
+          "type": "string",
+          "description": "Selected accent color identifier or #RRGGBB hex code.",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^(#[0-9a-fA-F]{6}|[a-z0-9-]+)$"
+        },
+        "chatFontSize": {
+          "type": "string",
+          "enum": ["xs", "sm", "md", "lg", "xl"],
+          "description": "Selected chat text size preset."
+        },
+        "memoryEnabled": {
+          "type": "boolean",
+          "description": "Whether cross-chat memory and past-chat recall are enabled."
+        },
+        "voiceName": {
+          "type": "string",
+          "enum": ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"],
+          "description": "Preferred Gemini TTS voice for voice mode and answer readout."
+        },
+        "voiceInputEnabled": {
+          "type": "boolean",
+          "description": "Whether microphone voice input is enabled."
+        },
+        "voiceOutputEnabled": {
+          "type": "boolean",
+          "description": "Whether TTS voice readout of assistant responses is enabled."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preferences were initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preferences were last updated."
+        }
+      },
+      "required": ["userId", "systemPrompt", "thinkingLevel", "activeConversationId", "createdAt", "updatedAt"]
+    },
+    "MemoryItem": {
+      "title": "MemoryItem",
+      "description": "A persistent cross-chat memory fact remembered about the user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier of the memory item.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "content": {
+          "type": "string",
+          "description": "Concise remembered fact about the user.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "category": {
+          "type": "string",
+          "enum": ["profile", "preference", "project", "fact", "other"],
+          "description": "Category of the remembered fact."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the memory was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the memory was last updated."
+        }
+      },
+      "required": ["id", "userId", "content", "category", "createdAt", "updatedAt"]
+    },
+    "AccountPresence": {
+      "title": "AccountPresence",
+      "description": "Minimal non-PII activity heartbeat record for a verified authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastSeenMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds when the user was last active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when presence record was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when presence record was last updated."
+        }
+      },
+      "required": ["userId", "lastSeenMs", "createdAt", "updatedAt"]
+    },
+    "AdminUsageSummary": {
+      "title": "AdminUsageSummary",
+      "description": "Persistent developer-only aggregate usage counters across Codex AI sessions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Fixed identifier ('usageSummary').",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "totalUniqueVisitors": {
+          "type": "integer",
+          "description": "Total unique users and visitors recorded all-time."
+        },
+        "registeredAccountsCount": {
+          "type": "integer",
+          "description": "Unique verified Google accounts recorded."
+        },
+        "guestVisitorsCount": {
+          "type": "integer",
+          "description": "Unique unauthenticated guest browsers recorded."
+        },
+        "peakOnline": {
+          "type": "integer",
+          "description": "Highest concurrent active users observed."
+        },
+        "peakOnlineAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds when peak concurrency occurred."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when aggregate document was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when aggregate document was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "totalUniqueVisitors",
+        "registeredAccountsCount",
+        "guestVisitorsCount",
+        "peakOnline",
+        "peakOnlineAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminCharacterConfig": {
+      "title": "AdminCharacterConfig",
+      "description": "Developer-only persistent global AI character configuration for Codex AI.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Fixed configuration identifier ('global').",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Whether the exact original default behavior of Codex AI is active."
+        },
+        "profileId": {
+          "type": "string",
+          "enum": [
+            "standard",
+            "friendly",
+            "professional",
+            "serious",
+            "cheerful",
+            "calm",
+            "smart_companion",
+            "concise_helper",
+            "custom"
+          ],
+          "description": "Active character preset identifier."
+        },
+        "friendliness": {
+          "type": "integer",
+          "description": "Warmth and friendliness level from 0 to 100."
+        },
+        "humor": {
+          "type": "integer",
+          "description": "Frequency of humor from 0 to 100."
+        },
+        "seriousness": {
+          "type": "integer",
+          "description": "Formality and seriousness level from 0 to 100."
+        },
+        "detail": {
+          "type": "integer",
+          "description": "Depth and thoroughness of answers from 0 to 100."
+        },
+        "brevity": {
+          "type": "integer",
+          "description": "Conciseness of answers from 0 to 100."
+        },
+        "proactivity": {
+          "type": "integer",
+          "description": "Proactiveness in offering ideas and follow-ups from 0 to 100."
+        },
+        "expressiveness": {
+          "type": "integer",
+          "description": "Emotional expressiveness from 0 to 100."
+        },
+        "customInstruction": {
+          "type": "string",
+          "description": "Developer-authored custom character prompt.",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when character config was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when character config was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "isDefault",
+        "profileId",
+        "friendliness",
+        "humor",
+        "seriousness",
+        "detail",
+        "brevity",
+        "proactivity",
+        "expressiveness",
+        "customInstruction",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Workspace projects belonging to a specific authenticated user."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Conversations belonging to a specific authenticated user."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a specific user conversation."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Workspace preferences for a specific authenticated user."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryItem" },
+      "description": "Cross-chat memory facts belonging to a specific authenticated user."
+    },
+    "/accountPresence/{userId}": {
+      "schema": { "$ref": "#/entities/AccountPresence" },
+      "description": "Non-PII activity presence records for verified accounts, readable by owner or verified developer."
+    },
+    "/adminMetrics/{metricId}": {
+      "schema": { "$ref": "#/entities/AdminUsageSummary" },
+      "description": "Developer-only persistent aggregate usage summary."
+    },
+    "/adminCharacter/{configId}": {
+      "schema": { "$ref": "#/entities/AdminCharacterConfig" },
+      "description": "Developer-only persistent global AI character configuration."
+    }
+  }
+}

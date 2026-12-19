@@ -1,0 +1,443 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
+    }
+
+    function isDeveloper() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'sashka4.ya@gmail.com';
+    }
+
+    function isValidSliderScore(val) {
+      return val is int && val >= 0 && val <= 100;
+    }
+
+    function isValidProject(data, userId, projectId) {
+      return data.keys().hasAll(['id', 'userId', 'name', 'description', 'instructions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'name', 'description', 'instructions', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == projectId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.description is string && data.description.size() <= 300
+        && data.instructions is string && data.instructions.size() <= 4000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data, userId, conversationId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'model', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'model', 'projectId', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == conversationId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
+        && (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128 && (data.projectId.size() == 0 || isValidId(data.projectId))))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttachmentNames(names) {
+      return names is list
+        && names.size() <= 5
+        && (names.size() < 1 || (names[0] is string && names[0].size() <= 200))
+        && (names.size() < 2 || (names[1] is string && names[1].size() <= 200))
+        && (names.size() < 3 || (names[2] is string && names[2].size() <= 200))
+        && (names.size() < 4 || (names[3] is string && names[3].size() <= 200))
+        && (names.size() < 5 || (names[4] is string && names[4].size() <= 200));
+    }
+
+    function isValidSourceItem(item) {
+      return item is map
+        && item.keys().hasAll(['title', 'url', 'domain'])
+        && item.keys().hasOnly(['title', 'url', 'domain'])
+        && item.title is string && item.title.size() <= 200
+        && item.url is string && item.url.size() >= 1 && item.url.size() <= 1000
+        && item.domain is string && item.domain.size() >= 1 && item.domain.size() <= 120;
+    }
+
+    function isValidSources(sources) {
+      return sources is list
+        && sources.size() <= 8
+        && (sources.size() < 1 || isValidSourceItem(sources[0]))
+        && (sources.size() < 2 || isValidSourceItem(sources[1]))
+        && (sources.size() < 3 || isValidSourceItem(sources[2]))
+        && (sources.size() < 4 || isValidSourceItem(sources[3]))
+        && (sources.size() < 5 || isValidSourceItem(sources[4]))
+        && (sources.size() < 6 || isValidSourceItem(sources[5]))
+        && (sources.size() < 7 || isValidSourceItem(sources[6]))
+        && (sources.size() < 8 || isValidSourceItem(sources[7]));
+    }
+
+    function isValidMessage(data, userId, conversationId, messageId) {
+      return data.keys().hasAll(['id', 'userId', 'conversationId', 'role', 'content', 'error', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'conversationId', 'role', 'content', 'error', 'model', 'attachmentNames', 'sources', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == messageId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.conversationId is string && data.conversationId == conversationId && isValidId(data.conversationId)
+        && data.role is string && (data.role == 'user' || data.role == 'assistant')
+        && data.content is string && data.content.size() <= 32000
+        && data.error is bool
+        && (!('model' in data) || (data.model is string && data.model.size() <= 80))
+        && (!('attachmentNames' in data) || isValidAttachmentNames(data.attachmentNames))
+        && (!('sources' in data) || isValidSources(data.sources))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data, userId) {
+      return data.keys().hasAll(['userId', 'systemPrompt', 'thinkingLevel', 'activeConversationId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'systemPrompt', 'thinkingLevel', 'activeConversationId', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.systemPrompt is string && data.systemPrompt.size() <= 4000
+        && data.thinkingLevel is string && data.thinkingLevel in ['LOW', 'MEDIUM', 'HIGH', 'XHIGH']
+        && data.activeConversationId is string && data.activeConversationId.size() <= 128
+        && (data.activeConversationId.size() == 0 || data.activeConversationId.matches('^[a-zA-Z0-9_\\-]+$'))
+        && (!('interfaceTheme' in data) || (data.interfaceTheme is string && data.interfaceTheme.size() >= 1 && data.interfaceTheme.size() <= 40 && data.interfaceTheme.matches('^[a-z0-9-]+$')))
+        && (!('accentColor' in data) || (data.accentColor is string && data.accentColor.size() >= 1 && data.accentColor.size() <= 40 && data.accentColor.matches('^(#[0-9a-fA-F]{6}|[a-z0-9-]+)$')))
+        && (!('chatFontSize' in data) || (data.chatFontSize is string && data.chatFontSize in ['xs', 'sm', 'md', 'lg', 'xl']))
+        && (!('memoryEnabled' in data) || data.memoryEnabled is bool)
+        && (!('voiceName' in data) || (data.voiceName is string && data.voiceName in ['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']))
+        && (!('voiceInputEnabled' in data) || data.voiceInputEnabled is bool)
+        && (!('voiceOutputEnabled' in data) || data.voiceOutputEnabled is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemory(data, userId, memoryId) {
+      return data.keys().hasAll(['id', 'userId', 'content', 'category', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'content', 'category', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == memoryId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 500
+        && data.category is string && data.category in ['profile', 'preference', 'project', 'fact', 'other']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccountPresence(data, userId) {
+      return data.keys().hasAll(['userId', 'lastSeenMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'lastSeenMs', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId.size() <= 128 && data.userId == userId && data.userId == request.auth.uid
+        && data.lastSeenMs is int && data.lastSeenMs >= 1700000000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMetric(data, metricId) {
+      return metricId == 'usageSummary'
+        && data.keys().hasAll(['id', 'totalUniqueVisitors', 'registeredAccountsCount', 'guestVisitorsCount', 'peakOnline', 'peakOnlineAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'totalUniqueVisitors', 'registeredAccountsCount', 'guestVisitorsCount', 'peakOnline', 'peakOnlineAtMs', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() <= 40 && data.id == 'usageSummary'
+        && data.totalUniqueVisitors is int && data.totalUniqueVisitors >= 0
+        && data.registeredAccountsCount is int && data.registeredAccountsCount >= 0
+        && data.guestVisitorsCount is int && data.guestVisitorsCount >= 0
+        && data.peakOnline is int && data.peakOnline >= 0
+        && data.peakOnlineAtMs is int && data.peakOnlineAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminCharacterConfig(data, configId) {
+      return configId == 'global'
+        && data.keys().hasAll(['id', 'isDefault', 'profileId', 'friendliness', 'humor', 'seriousness', 'detail', 'brevity', 'proactivity', 'expressiveness', 'customInstruction', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'isDefault', 'profileId', 'friendliness', 'humor', 'seriousness', 'detail', 'brevity', 'proactivity', 'expressiveness', 'customInstruction', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() <= 40 && data.id == 'global'
+        && data.isDefault is bool
+        && data.profileId is string && data.profileId.size() >= 1 && data.profileId.size() <= 40
+        && data.profileId in ['standard', 'friendly', 'professional', 'serious', 'cheerful', 'calm', 'smart_companion', 'concise_helper', 'custom']
+        && isValidSliderScore(data.friendliness)
+        && isValidSliderScore(data.humor)
+        && isValidSliderScore(data.seriousness)
+        && isValidSliderScore(data.detail)
+        && isValidSliderScore(data.brevity)
+        && isValidSliderScore(data.proactivity)
+        && isValidSliderScore(data.expressiveness)
+        && data.customInstruction is string && data.customInstruction.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/projects/{projectId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(projectId);
+
+      allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(projectId)
+        && isValidProject(incoming(), userId, projectId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(projectId)
+        && isValidProject(incoming(), userId, projectId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['description', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['instructions', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'instructions', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(projectId);
+    }
+
+    match /users/{userId}/conversations/{conversationId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(conversationId);
+
+      allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(conversationId)
+        && isValidConversation(incoming(), userId, conversationId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          !('projectId' in incoming()) ||
+          incoming().projectId.size() == 0 ||
+          (
+            existsAfter(/databases/$(database)/documents/users/$(userId)/projects/$(incoming().projectId)) &&
+            getAfter(/databases/$(database)/documents/users/$(userId)/projects/$(incoming().projectId)).data.userId == request.auth.uid
+          )
+        );
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(conversationId)
+        && isValidConversation(incoming(), userId, conversationId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          !('projectId' in incoming()) ||
+          incoming().projectId.size() == 0 ||
+          (
+            existsAfter(/databases/$(database)/documents/users/$(userId)/projects/$(incoming().projectId)) &&
+            getAfter(/databases/$(database)/documents/users/$(userId)/projects/$(incoming().projectId)).data.userId == request.auth.uid
+          )
+        )
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['model', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['projectId', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'model', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(conversationId);
+
+      match /messages/{messageId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.userId == request.auth.uid;
+
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), userId, conversationId, messageId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId))
+          && getAfter(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.userId == request.auth.uid;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), userId, conversationId, messageId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().conversationId == existing().conversationId
+          && incoming().role == existing().role
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.userId == request.auth.uid
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'sources', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'updatedAt'])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.userId == request.auth.uid;
+      }
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && settingId == 'preferences';
+
+      allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && settingId == 'preferences'
+        && isValidSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && settingId == 'preferences'
+        && isValidSettings(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['activeConversationId', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['memoryEnabled', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['systemPrompt', 'thinkingLevel', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'activeConversationId', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && settingId == 'preferences';
+    }
+
+    match /users/{userId}/memories/{memoryId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(memoryId);
+
+      allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(memoryId)
+        && isValidMemory(incoming(), userId, memoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(memoryId)
+        && isValidMemory(incoming(), userId, memoryId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['content', 'category', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(memoryId);
+    }
+
+    match /accountPresence/{userId} {
+      allow get: if (isVerifiedOwner(userId) || isDeveloper()) && isValidId(userId);
+
+      allow list: if isDeveloper()
+        || (isSignedIn() && request.auth.token.email_verified == true && resource.data.userId == request.auth.uid);
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidAccountPresence(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidAccountPresence(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastSeenMs', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+    }
+
+    match /adminMetrics/{metricId} {
+      allow get: if isDeveloper() && metricId == 'usageSummary';
+
+      allow list: if isDeveloper() && resource.data.id == 'usageSummary';
+
+      allow create: if isDeveloper()
+        && isValidAdminMetric(incoming(), metricId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isDeveloper()
+        && isValidAdminMetric(incoming(), metricId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['totalUniqueVisitors', 'registeredAccountsCount', 'guestVisitorsCount', 'peakOnline', 'peakOnlineAtMs', 'updatedAt']);
+
+      allow delete: if isDeveloper() && metricId == 'usageSummary';
+    }
+
+    match /adminCharacter/{configId} {
+      allow get: if isDeveloper() && configId == 'global';
+
+      allow list: if isDeveloper() && resource.data.id == 'global';
+
+      allow create: if isDeveloper()
+        && isValidAdminCharacterConfig(incoming(), configId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isDeveloper()
+        && isValidAdminCharacterConfig(incoming(), configId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'isDefault',
+          'profileId',
+          'friendliness',
+          'humor',
+          'seriousness',
+          'detail',
+          'brevity',
+          'proactivity',
+          'expressiveness',
+          'customInstruction',
+          'updatedAt'
+        ]);
+
+      allow delete: if isDeveloper() && configId == 'global';
+    }
+  }
+}

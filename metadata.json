@@ -1,0 +1,6 @@
+{
+  "name": "Codex AI",
+  "description": "Интеллектуальный ИИ-чат Codex AI на базе Google Gemini с поддержкой анализа изображений, PDF, TXT, DOCX и видео на русском языке.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

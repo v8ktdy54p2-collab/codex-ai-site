@@ -1,0 +1,1363 @@
+import type { VoiceName } from '../types/chat';
+
+export interface VoiceCapabilities {
+  hasMediaRecorder: boolean;
+  hasAudioContext: boolean;
+  isIos: boolean;
+  isMobile: boolean;
+  isSafari: boolean;
+  supportsAutoBargeIn: boolean;
+  limitationNote: string | null;
+}
+
+export function detectVoiceCapabilities(): VoiceCapabilities {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return {
+      hasMediaRecorder: false,
+      hasAudioContext: false,
+      isIos: false,
+      isMobile: false,
+      isSafari: false,
+      supportsAutoBargeIn: false,
+      limitationNote: 'Голосовой режим доступен только в браузере.',
+    };
+  }
+
+  const ua = navigator.userAgent || '';
+  const isIos =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isAndroid = /Android/i.test(ua);
+  const isMobile = isIos || isAndroid;
+  const isSafari =
+    isIos || (/Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Android/i.test(ua));
+  const hasMediaRecorder =
+    Boolean(navigator.mediaDevices?.getUserMedia) && typeof MediaRecorder !== 'undefined';
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  const hasAudioContext = Boolean(AudioCtx);
+
+  let limitationNote: string | null = null;
+  if (!hasMediaRecorder) {
+    limitationNote =
+      'Этот браузер не поддерживает запись аудио через MediaRecorder. Непрерывный голосовой диалог недоступен.';
+  } else if (isMobile) {
+    limitationNote =
+      'На смартфоне одновременная работа микрофона и динамика сильно снижает громкость, поэтому во время ответа ИИ микрофон отключается для максимальной громкости. Чтобы перебить Codex AI, нажмите «Перебить и сказать».';
+  } else if (!hasAudioContext) {
+    limitationNote =
+      'Браузер не поддерживает Web Audio API: автоматическое определение паузы речи может не работать — используйте кнопку «Отправить фразу».';
+  }
+
+  return {
+    hasMediaRecorder,
+    hasAudioContext,
+    isIos,
+    isMobile,
+    isSafari,
+    supportsAutoBargeIn: hasMediaRecorder && hasAudioContext && !isMobile,
+    limitationNote,
+  };
+}
+
+export function pickVoiceRecorderMimeType(): string | undefined {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return undefined;
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+  ];
+  for (const type of candidates) {
+    if (MediaRecorder.isTypeSupported(type)) {
+      return type;
+    }
+  }
+  return undefined;
+}
+
+export function cleanTextForSpeech(rawText: string): string {
+  return rawText
+    .replace(/```[\s\S]*?```/g, ' код приведён в чате ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/\S+/gi, 'ссылка в чате')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/[*_~>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractSpeakableChunks(
+  fullRawText: string,
+  consumedRawLen: number,
+  isFinal: boolean,
+): { chunks: string[]; nextRawOffset: number } {
+  const remaining = fullRawText.slice(consumedRawLen);
+  if (!remaining) {
+    return { chunks: [], nextRawOffset: consumedRawLen };
+  }
+
+  const chunks: string[] = [];
+  let cursor = 0;
+
+  // Не разрезаем незавершённый блок кода ```...``` до закрытия
+  const openFenceIdx = remaining.indexOf('```');
+  const safeSearchLimit =
+    openFenceIdx >= 0 && remaining.indexOf('```', openFenceIdx + 3) === -1 && !isFinal
+      ? openFenceIdx
+      : remaining.length;
+
+  const sliceForScan = remaining.slice(0, safeSearchLimit);
+  const boundaryRe = /([.!?…]+(?:\s+|$)|\n{2,})/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = boundaryRe.exec(sliceForScan)) !== null) {
+    const endIdx = match.index + match[0].length;
+    const candidateRaw = sliceForScan.slice(cursor, endIdx);
+    const cleaned = cleanTextForSpeech(candidateRaw);
+    const minLen = consumedRawLen === 0 && chunks.length === 0 ? 6 : 14;
+    if (cleaned.length >= minLen || isFinal) {
+      if (cleaned) chunks.push(cleaned);
+      cursor = endIdx;
+    }
+  }
+
+  // Для самой первой фразы в голосовом диалоге начинаем озвучку на первой же естественной паузе
+  if (!isFinal && consumedRawLen === 0 && chunks.length === 0 && cursor === 0) {
+    const firstPart = sliceForScan.slice(0, 140);
+    const earlyBreakIdx = Math.max(
+      firstPart.indexOf(', ', 24),
+      firstPart.indexOf('; ', 20),
+      firstPart.indexOf(': ', 18),
+      firstPart.indexOf(' — ', 18),
+      firstPart.indexOf('\n', 16),
+    );
+    if (earlyBreakIdx >= 16) {
+      const candidateRaw = sliceForScan.slice(0, earlyBreakIdx + 1);
+      const cleaned = cleanTextForSpeech(candidateRaw);
+      if (cleaned.length >= 18) {
+        chunks.push(cleaned);
+        cursor = earlyBreakIdx + 1;
+      }
+    }
+  }
+
+  // Если пришло слишком много текста без точки — режем мягко по запятой/переводу строки
+  if (!isFinal && safeSearchLimit - cursor > 190) {
+    const sub = sliceForScan.slice(cursor);
+    const softIdx = Math.max(
+      sub.lastIndexOf(', ', 170),
+      sub.lastIndexOf('; ', 170),
+      sub.lastIndexOf('\n', 170),
+    );
+    if (softIdx >= 50) {
+      const candidateRaw = sub.slice(0, softIdx + 1);
+      const cleaned = cleanTextForSpeech(candidateRaw);
+      if (cleaned) chunks.push(cleaned);
+      cursor += softIdx + 1;
+    }
+  }
+
+  if (isFinal && cursor < remaining.length) {
+    const tail = cleanTextForSpeech(remaining.slice(cursor));
+    if (tail) {
+      chunks.push(tail);
+    }
+    cursor = remaining.length;
+  }
+
+  return {
+    chunks,
+    nextRawOffset: consumedRawLen + cursor,
+  };
+}
+
+// ============================================================================
+// Единый глобальный контроллер воспроизведения TTS (никогда не допускает 2 одновременных аудио)
+// ============================================================================
+
+export interface TtsPlaybackTimeline {
+  nextStartTime: number;
+  hadAudioBefore: boolean;
+}
+
+let sharedAudioCtx: AudioContext | null = null;
+let sharedMicAudioCtx: AudioContext | null = null;
+let masterOutputInputNode: AudioNode | null = null;
+let masterOutputOwnerCtx: AudioContext | null = null;
+let masterOutputAnalyser: AnalyserNode | null = null;
+let masterOutputAnalyserData: Uint8Array<ArrayBuffer> | null = null;
+let outputContextUnlockedPulseDone = false;
+const activeScheduledSources = new Set<AudioBufferSourceNode>();
+let activeHtmlAudio: HTMLAudioElement | null = null;
+let activeHtmlObjectUrl: string | null = null;
+let activeAbortController: AbortController | null = null;
+let activePlayingId: string | null = null;
+let playbackGeneration = 0;
+
+type PlaybackListener = (playingId: string | null) => void;
+
+const playbackListeners = new Set<PlaybackListener>();
+
+function notifyPlaybackListeners(): void {
+  for (const listener of playbackListeners) {
+    try {
+      listener(activePlayingId);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function subscribeTtsPlayback(listener: PlaybackListener): () => void {
+  playbackListeners.add(listener);
+  listener(activePlayingId);
+  return () => {
+    playbackListeners.delete(listener);
+  };
+}
+
+export function getActiveTtsPlaybackId(): string | null {
+  return activePlayingId;
+}
+
+export function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedAudioCtx && sharedAudioCtx.state !== 'closed') {
+    return sharedAudioCtx;
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    sharedAudioCtx = new AudioCtx();
+    masterOutputInputNode = null;
+    masterOutputOwnerCtx = null;
+    masterOutputAnalyser = null;
+    masterOutputAnalyserData = null;
+    outputContextUnlockedPulseDone = false;
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+export function getMicAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedMicAudioCtx && sharedMicAudioCtx.state !== 'closed') {
+    return sharedMicAudioCtx;
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    sharedMicAudioCtx = new AudioCtx();
+    return sharedMicAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+export function suspendMicAudioContext(): void {
+  if (!sharedMicAudioCtx) return;
+  try {
+    if (sharedMicAudioCtx.state === 'running') {
+      void sharedMicAudioCtx.suspend().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function closeMicAudioContext(): void {
+  if (!sharedMicAudioCtx) return;
+  try {
+    if (sharedMicAudioCtx.state !== 'closed') {
+      void sharedMicAudioCtx.close().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+  sharedMicAudioCtx = null;
+}
+
+function createSoftLimiterCurve(): Float32Array<ArrayBuffer> {
+  // Вход в WaveShaper масштабирован на 1/3, поэтому диапазон x в [-1, 1] покрывает до ±3.0 амплитуды без жёсткого клиппинга
+  const size = 4097;
+  const curve = new Float32Array(new ArrayBuffer(size * 4));
+  const knee = 0.72;
+  const headroom = 0.27; // max = 0.72 + 0.27 = 0.990
+  for (let i = 0; i < size; i++) {
+    const x = (i * 2) / (size - 1) - 1;
+    const u = x * 3.0;
+    const absU = Math.abs(u);
+    if (absU <= knee) {
+      curve[i] = u;
+    } else {
+      const sign = u < 0 ? -1 : 1;
+      curve[i] = sign * (knee + headroom * Math.tanh((absU - knee) / headroom));
+    }
+  }
+  return curve;
+}
+
+function getMasterVoiceOutputNode(ctx: AudioContext): AudioNode {
+  if (masterOutputInputNode && masterOutputOwnerCtx === ctx) {
+    return masterOutputInputNode;
+  }
+  try {
+    // 1. Убираем инфразвук (<95 Гц), который съедает запас динамика телефона без пользы для речи
+    const highpass = ctx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.value = 95;
+    highpass.Q.value = 0.707;
+
+    // 2. Плотность середины (1.2 кГц, +2.0 дБ) + разборчивость и громкость речи на динамиках (2.6 кГц, +4.2 дБ)
+    const warmBody = ctx.createBiquadFilter();
+    warmBody.type = 'peaking';
+    warmBody.frequency.value = 1200;
+    warmBody.Q.value = 0.7;
+    warmBody.gain.value = 2.0;
+
+    const presence = ctx.createBiquadFilter();
+    presence.type = 'peaking';
+    presence.frequency.value = 2600;
+    presence.Q.value = 0.85;
+    presence.gain.value = 4.2;
+
+    // 3. Мощное усиление перед мягким компрессором (+12.5 дБ)
+    const preGain = ctx.createGain();
+    preGain.gain.value = 4.2;
+
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -8.5;
+    compressor.knee.value = 6;
+    compressor.ratio.value = 5.5;
+    compressor.attack.value = 0.002;
+    compressor.release.value = 0.075;
+
+    // 4. Громкая компенсация после компрессора (эффективный гейн 3.36x = 1.12 * 3.0 перед мягким лимитером)
+    const postGain = ctx.createGain();
+    postGain.gain.value = 1.12;
+
+    const softLimiter = ctx.createWaveShaper();
+    softLimiter.curve = createSoftLimiterCurve();
+    softLimiter.oversample = '2x';
+
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.55;
+
+    highpass.connect(warmBody);
+    warmBody.connect(presence);
+    presence.connect(preGain);
+    preGain.connect(compressor);
+    compressor.connect(postGain);
+    postGain.connect(softLimiter);
+    softLimiter.connect(analyser);
+    analyser.connect(ctx.destination);
+
+    masterOutputInputNode = highpass;
+    masterOutputOwnerCtx = ctx;
+    masterOutputAnalyser = analyser;
+    masterOutputAnalyserData = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+    return highpass;
+  } catch {
+    const fallbackGain = ctx.createGain();
+    fallbackGain.gain.value = 4.0;
+    fallbackGain.connect(ctx.destination);
+    masterOutputInputNode = fallbackGain;
+    masterOutputOwnerCtx = ctx;
+    masterOutputAnalyser = null;
+    masterOutputAnalyserData = null;
+    return fallbackGain;
+  }
+}
+
+export function getVoiceOutputLevel(): number {
+  if (
+    !masterOutputAnalyser ||
+    !masterOutputAnalyserData ||
+    !sharedAudioCtx ||
+    sharedAudioCtx.state !== 'running'
+  ) {
+    return 0;
+  }
+  try {
+    masterOutputAnalyser.getByteTimeDomainData(masterOutputAnalyserData);
+    let sumSq = 0;
+    for (let i = 0; i < masterOutputAnalyserData.length; i++) {
+      const norm = (masterOutputAnalyserData[i] - 128) / 128;
+      sumSq += norm * norm;
+    }
+    const rms = Math.sqrt(sumSq / masterOutputAnalyserData.length);
+    return Math.min(1, Math.max(0, (rms - 0.03) * 1.9));
+  } catch {
+    return 0;
+  }
+}
+
+async function safeResumeAudioContext(ctx: AudioContext): Promise<boolean> {
+  if (ctx.state === 'running') return true;
+  try {
+    await Promise.race([
+      ctx.resume(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+    ]);
+  } catch {
+    // ignore
+  }
+  return String(ctx.state) === 'running';
+}
+
+export async function unlockVoiceAudioOutput(prewarmMic = false): Promise<AudioContext | null> {
+  const ctx = getSharedAudioContext();
+  if (prewarmMic) {
+    const micCtx = getMicAudioContext();
+    if (micCtx && micCtx.state !== 'running') {
+      void safeResumeAudioContext(micCtx);
+    }
+  }
+  if (!ctx) return null;
+  const wasNotRunning = ctx.state !== 'running';
+  try {
+    await safeResumeAudioContext(ctx);
+    if (wasNotRunning || !outputContextUnlockedPulseDone) {
+      // Короткий беззвучный импульс внутри пользовательского клика разблокирует вывод на iOS Safari
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(ctx.destination);
+      src.start(0);
+      outputContextUnlockedPulseDone = true;
+    }
+  } catch {
+    // ignore
+  }
+  return ctx;
+}
+
+function cleanupAudioNodesOnly(): void {
+  if (activeScheduledSources.size > 0) {
+    for (const src of activeScheduledSources) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    activeScheduledSources.clear();
+  }
+  if (activeHtmlAudio) {
+    try {
+      activeHtmlAudio.onended = null;
+      activeHtmlAudio.onerror = null;
+      activeHtmlAudio.pause();
+      activeHtmlAudio.src = '';
+    } catch {
+      // ignore
+    }
+    activeHtmlAudio = null;
+  }
+  if (activeHtmlObjectUrl) {
+    try {
+      URL.revokeObjectURL(activeHtmlObjectUrl);
+    } catch {
+      // ignore
+    }
+    activeHtmlObjectUrl = null;
+  }
+}
+
+export function stopAllTtsPlayback(): void {
+  playbackGeneration += 1;
+  if (activeAbortController) {
+    try {
+      activeAbortController.abort();
+    } catch {
+      // ignore
+    }
+    activeAbortController = null;
+  }
+  cleanupAudioNodesOnly();
+  if (activePlayingId !== null) {
+    activePlayingId = null;
+    notifyPlaybackListeners();
+  }
+}
+
+export function stopTtsNodesKeepingVoiceLock(): void {
+  cleanupAudioNodesOnly();
+}
+
+export async function fetchTtsWavBuffer(
+  text: string,
+  voiceName: VoiceName,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer> {
+  const cleaned = cleanTextForSpeech(text).slice(0, 3200);
+  if (!cleaned) {
+    throw new Error('Нет текста для озвучивания.');
+  }
+
+  const res = await fetch('/api/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({ text: cleaned, voiceName }),
+  });
+
+  if (!res.ok) {
+    let errText = 'Не удалось озвучить ответ.';
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) errText = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errText);
+  }
+
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength <= 44) {
+    throw new Error('Сервер вернул пустой аудиопоток.');
+  }
+  return buf;
+}
+
+export function startTtsStreamFetch(
+  text: string,
+  voiceName: VoiceName,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const cleaned = cleanTextForSpeech(text).slice(0, 3200);
+  if (!cleaned) {
+    return Promise.reject(new Error('Нет текста для озвучивания.'));
+  }
+
+  return fetch('/api/tts?stream=1', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({ text: cleaned, voiceName }),
+  });
+}
+
+export async function playTtsStreamResponse(
+  responsePromise: Promise<Response>,
+  options: {
+    playbackId: string;
+    signal?: AbortSignal;
+    keepPlayingIdOnFinish?: boolean;
+    preserveScheduledOnStart?: boolean;
+    timeline?: TtsPlaybackTimeline;
+    onAudioStart?: () => void;
+  },
+): Promise<void> {
+  const genAtStart = playbackGeneration;
+  if (!options.preserveScheduledOnStart) {
+    cleanupAudioNodesOnly();
+  }
+
+  if (options.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const res = await responsePromise;
+  if (options.signal?.aborted || playbackGeneration !== genAtStart) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  if (!res.ok) {
+    let errText = 'Не удалось озвучить ответ.';
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) errText = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errText);
+  }
+
+  const ctype = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ctype.includes('audio/l16') || !res.body) {
+    const wavBytes = await res.arrayBuffer();
+    if (wavBytes.byteLength <= 44) {
+      throw new Error('Сервер вернул пустой аудиопоток.');
+    }
+    options.onAudioStart?.();
+    await playWavArrayBuffer(wavBytes, options);
+    return;
+  }
+
+  const sampleRateHeader = Number(res.headers.get('x-sample-rate') || '24000');
+  const sampleRate =
+    Number.isFinite(sampleRateHeader) && sampleRateHeader >= 8000 && sampleRateHeader <= 96000
+      ? sampleRateHeader
+      : 24000;
+
+  const ctx = await unlockVoiceAudioOutput();
+  if (options.signal?.aborted || playbackGeneration !== genAtStart) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  if (!ctx || ctx.state !== 'running') {
+    // Fallback для редких случаев заблокированного AudioContext: собираем PCM в WAV Blob
+    const pcmAll = new Uint8Array(await res.arrayBuffer());
+    if (pcmAll.byteLength < 4) {
+      throw new Error('Сервер вернул пустой аудиопоток.');
+    }
+    const wavBuffer = wrapPcmAsWav(pcmAll, sampleRate);
+    options.onAudioStart?.();
+    await playWavArrayBuffer(wavBuffer, options);
+    return;
+  }
+
+  if (activePlayingId !== options.playbackId) {
+    activePlayingId = options.playbackId;
+    notifyPlaybackListeners();
+  }
+
+  const clearIfOwner = () => {
+    if (
+      !options.keepPlayingIdOnFinish &&
+      playbackGeneration === genAtStart &&
+      activePlayingId === options.playbackId
+    ) {
+      activePlayingId = null;
+      notifyPlaybackListeners();
+    }
+  };
+
+  const reader = res.body.getReader();
+  let leftoverByte: number | null = null;
+  const timeline = options.timeline;
+  const sentenceGapSec = timeline?.hadAudioBefore ? 0.045 : 0;
+  let nextStartTime =
+    timeline && timeline.nextStartTime > ctx.currentTime + 0.008
+      ? timeline.nextStartTime + sentenceGapSec
+      : 0;
+  let scheduledCount = 0;
+  let startedNotified = false;
+  let lastSourcePromise: Promise<void> = Promise.resolve();
+  let abortRejector: ((reason?: unknown) => void) | null = null;
+  let watchdogTimer: number | null = null;
+
+  const onAbort = () => {
+    if (watchdogTimer !== null) {
+      window.clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    try {
+      void reader.cancel();
+    } catch {
+      // ignore
+    }
+    cleanupAudioNodesOnly();
+    clearIfOwner();
+    abortRejector?.(new DOMException('Aborted', 'AbortError'));
+  };
+
+  if (options.signal) {
+    if (options.signal.aborted) {
+      onAbort();
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    options.signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  // Если на iOS/Safari AudioContext внезапно перешёл в suspended/interrupted во время речи, мягко восстанавливаем его
+  watchdogTimer = window.setInterval(() => {
+    if (options.signal?.aborted || playbackGeneration !== genAtStart) {
+      if (watchdogTimer !== null) {
+        window.clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+      return;
+    }
+    if (String(ctx.state) !== 'running' && ctx.state !== 'closed') {
+      void ctx.resume().catch(() => {});
+    }
+  }, 350);
+
+  const schedulePcmChunk = (rawChunk: Uint8Array, isVeryFirstChunkOfTurn: boolean) => {
+    if (options.signal?.aborted || playbackGeneration !== genAtStart) return;
+
+    let combined = rawChunk;
+    if (leftoverByte !== null) {
+      const merged = new Uint8Array(rawChunk.length + 1);
+      merged[0] = leftoverByte;
+      merged.set(rawChunk, 1);
+      combined = merged;
+      leftoverByte = null;
+    }
+
+    if (combined.length % 2 === 1) {
+      leftoverByte = combined[combined.length - 1];
+      combined = combined.subarray(0, combined.length - 1);
+    }
+    if (combined.length < 2) return;
+
+    const sampleCount = combined.length / 2;
+    const audioBuffer = ctx.createBuffer(1, sampleCount, sampleRate);
+    const channel = audioBuffer.getChannelData(0);
+    const view = new DataView(combined.buffer, combined.byteOffset, combined.byteLength);
+    for (let i = 0; i < sampleCount; i++) {
+      channel[i] = view.getInt16(i * 2, true) / 32768;
+    }
+
+    const now = ctx.currentTime;
+    const hadDiscontinuity = nextStartTime === 0 || nextStartTime < now + 0.004;
+    if (hadDiscontinuity) {
+      nextStartTime = now + (isVeryFirstChunkOfTurn ? 0.015 : 0.008);
+    }
+
+    // Короткий мягкий fade-in (4 мс) только на старте нового потока или после микропаузы — убирает щелчки
+    if (hadDiscontinuity) {
+      const fadeSamples = Math.min(sampleCount, Math.round(sampleRate * 0.004));
+      for (let i = 0; i < fadeSamples; i++) {
+        channel[i] *= i / fadeSamples;
+      }
+    }
+
+    const source = ctx.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(getMasterVoiceOutputNode(ctx));
+    activeScheduledSources.add(source);
+
+    const startAt = nextStartTime;
+    nextStartTime += audioBuffer.duration;
+    if (timeline) {
+      timeline.nextStartTime = nextStartTime;
+      timeline.hadAudioBefore = true;
+    }
+    scheduledCount += 1;
+
+    if (!startedNotified) {
+      startedNotified = true;
+      options.onAudioStart?.();
+    }
+
+    lastSourcePromise = new Promise<void>((resolve) => {
+      source.onended = () => {
+        activeScheduledSources.delete(source);
+        try {
+          source.disconnect();
+        } catch {
+          // ignore
+        }
+        resolve();
+      };
+    });
+
+    source.start(startAt);
+  };
+
+  try {
+    await Promise.race([
+      (async () => {
+        while (true) {
+          if (options.signal?.aborted || playbackGeneration !== genAtStart) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.length > 0) {
+            schedulePcmChunk(value, scheduledCount === 0);
+          }
+        }
+        if (scheduledCount === 0) {
+          throw new Error('Сервер вернул пустой аудиопоток.');
+        }
+        const remainingAudioMs = Math.max(4500, (nextStartTime - ctx.currentTime) * 1000 + 6000);
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(tailGuard);
+            resolve();
+          };
+          const tailGuard = window.setTimeout(finish, remainingAudioMs);
+          void lastSourcePromise.then(finish, finish);
+        });
+      })(),
+      new Promise<never>((_, reject) => {
+        abortRejector = reject;
+      }),
+    ]);
+  } finally {
+    if (watchdogTimer !== null) {
+      window.clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    options.signal?.removeEventListener('abort', onAbort);
+    clearIfOwner();
+  }
+}
+
+function softBoostSpeechSample(u: number): number {
+  const knee = 0.72;
+  const headroom = 0.27;
+  const absU = Math.abs(u);
+  if (absU <= knee) return u;
+  const sign = u < 0 ? -1 : 1;
+  return sign * (knee + headroom * Math.tanh((absU - knee) / headroom));
+}
+
+function wrapPcmAsWav(pcmBytes: Uint8Array, sampleRate: number): ArrayBuffer {
+  const dataSize = pcmBytes.byteLength - (pcmBytes.byteLength % 2);
+  const out = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(out);
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const srcView = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, dataSize);
+  const sampleCount = dataSize / 2;
+  let prevIn = 0;
+  let prevOut = 0;
+  const hpAlpha = 0.975;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = srcView.getInt16(i * 2, true) / 32768;
+    const hp = hpAlpha * (prevOut + sample - prevIn);
+    prevIn = sample;
+    prevOut = hp;
+    const boosted = softBoostSpeechSample(hp * 6.2);
+    view.setInt16(44 + i * 2, Math.max(-32767, Math.min(32767, Math.round(boosted * 32767))), true);
+  }
+  return out;
+}
+
+function findWavDataRegion(view: DataView, byteLength: number): { offset: number; size: number } | null {
+  if (byteLength < 44) return null;
+  let pos = 12;
+  while (pos + 8 <= byteLength) {
+    const id =
+      String.fromCharCode(view.getUint8(pos)) +
+      String.fromCharCode(view.getUint8(pos + 1)) +
+      String.fromCharCode(view.getUint8(pos + 2)) +
+      String.fromCharCode(view.getUint8(pos + 3));
+    const chunkSize = view.getUint32(pos + 4, true);
+    if (id === 'data') {
+      const dataStart = pos + 8;
+      const available = Math.max(0, Math.min(chunkSize, byteLength - dataStart));
+      return { offset: dataStart, size: available };
+    }
+    const step = 8 + chunkSize + (chunkSize % 2);
+    if (step <= 8) break;
+    pos += step;
+  }
+  return null;
+}
+
+function boostWavForHtmlAudio(wavBytes: ArrayBuffer): ArrayBuffer {
+  if (wavBytes.byteLength <= 44) return wavBytes;
+  const srcView = new DataView(wavBytes);
+  const channels = srcView.getUint16(22, true);
+  const bitsPerSample = srcView.getUint16(34, true);
+  if (channels !== 1 || bitsPerSample !== 16) return wavBytes;
+  const region = findWavDataRegion(srcView, wavBytes.byteLength) ?? {
+    offset: 44,
+    size: wavBytes.byteLength - 44,
+  };
+  if (region.size < 2) return wavBytes;
+  const copy = wavBytes.slice(0);
+  const outView = new DataView(copy);
+  const sampleCount = Math.floor(region.size / 2);
+  let prevIn = 0;
+  let prevOut = 0;
+  const hpAlpha = 0.975;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = outView.getInt16(region.offset + i * 2, true) / 32768;
+    const hp = hpAlpha * (prevOut + sample - prevIn);
+    prevIn = sample;
+    prevOut = hp;
+    const boosted = softBoostSpeechSample(hp * 6.2);
+    outView.setInt16(
+      region.offset + i * 2,
+      Math.max(-32767, Math.min(32767, Math.round(boosted * 32767))),
+      true,
+    );
+  }
+  return copy;
+}
+
+export async function playWavArrayBuffer(
+  wavBytes: ArrayBuffer,
+  options: {
+    playbackId: string;
+    signal?: AbortSignal;
+    keepPlayingIdOnFinish?: boolean;
+  },
+): Promise<void> {
+  const genAtStart = playbackGeneration;
+  cleanupAudioNodesOnly();
+
+  if (options.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  if (activePlayingId !== options.playbackId) {
+    activePlayingId = options.playbackId;
+    notifyPlaybackListeners();
+  }
+
+  const clearIfOwner = () => {
+    if (
+      !options.keepPlayingIdOnFinish &&
+      playbackGeneration === genAtStart &&
+      activePlayingId === options.playbackId
+    ) {
+      activePlayingId = null;
+      notifyPlaybackListeners();
+    }
+  };
+
+  const ctx = await unlockVoiceAudioOutput();
+  if (options.signal?.aborted || playbackGeneration !== genAtStart) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  if (ctx && ctx.state === 'running') {
+    try {
+      // decodeAudioData может отсоединить переданный ArrayBuffer, поэтому передаём копию
+      const decoded = await ctx.decodeAudioData(wavBytes.slice(0));
+      if (options.signal?.aborted || playbackGeneration !== genAtStart) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const source = ctx.createBufferSource();
+        source.buffer = decoded;
+        source.connect(getMasterVoiceOutputNode(ctx));
+        activeScheduledSources.add(source);
+
+        const onAbort = () => {
+          cleanupAudioNodesOnly();
+          clearIfOwner();
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+
+        if (options.signal) {
+          if (options.signal.aborted) {
+            onAbort();
+            return;
+          }
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        source.onended = () => {
+          options.signal?.removeEventListener('abort', onAbort);
+          activeScheduledSources.delete(source);
+          try {
+            source.disconnect();
+          } catch {
+            // ignore
+          }
+          clearIfOwner();
+          resolve();
+        };
+
+        try {
+          source.start(0);
+        } catch (err) {
+          options.signal?.removeEventListener('abort', onAbort);
+          activeScheduledSources.delete(source);
+          clearIfOwner();
+          reject(err);
+        }
+      });
+      return;
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
+      // Fallback ниже через HTMLAudioElement, если decodeAudioData не сработал
+    }
+  }
+
+  if (options.signal?.aborted || playbackGeneration !== genAtStart) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const boostedWav = boostWavForHtmlAudio(wavBytes);
+  const blob = new Blob([boostedWav], { type: 'audio/wav' });
+  const objectUrl = URL.createObjectURL(blob);
+  activeHtmlObjectUrl = objectUrl;
+
+  await new Promise<void>((resolve, reject) => {
+    const audio = new Audio(objectUrl);
+    audio.volume = 1;
+    audio.setAttribute('playsinline', 'true');
+    activeHtmlAudio = audio;
+
+    const cleanup = () => {
+      options.signal?.removeEventListener('abort', onAbort);
+      if (activeHtmlAudio === audio) {
+        activeHtmlAudio = null;
+      }
+      if (activeHtmlObjectUrl === objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        activeHtmlObjectUrl = null;
+      }
+      clearIfOwner();
+    };
+
+    const onAbort = () => {
+      try {
+        audio.pause();
+      } catch {
+        // ignore
+      }
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    audio.onended = () => {
+      cleanup();
+      resolve();
+    };
+    audio.onerror = () => {
+      cleanup();
+      reject(new Error('Ошибка воспроизведения аудио.'));
+    };
+
+    void audio.play().catch((err) => {
+      cleanup();
+      reject(
+        err instanceof Error
+          ? err
+          : new Error('Браузер заблокировал воспроизведение звука.'),
+      );
+    });
+  });
+}
+
+export async function speakSingleText(
+  id: string,
+  text: string,
+  voiceName: VoiceName,
+): Promise<void> {
+  stopAllTtsPlayback();
+  const controller = new AbortController();
+  activeAbortController = controller;
+  const gen = playbackGeneration;
+
+  activePlayingId = id;
+  notifyPlaybackListeners();
+
+  try {
+    await unlockVoiceAudioOutput();
+    const cleaned = cleanTextForSpeech(text);
+    if (!cleaned) {
+      throw new Error('В сообщении нет текста для озвучивания.');
+    }
+
+    // Длинные ответы из обычного чата делим на части по ~900 символов, чтобы не превышать лимит TTS
+    const segments: string[] = [];
+    let remaining = cleaned;
+    while (remaining.length > 900) {
+      let cut = remaining.lastIndexOf('. ', 900);
+      if (cut < 300) cut = remaining.lastIndexOf(' ', 900);
+      if (cut < 200) cut = 900;
+      segments.push(remaining.slice(0, cut + 1).trim());
+      remaining = remaining.slice(cut + 1).trim();
+    }
+    if (remaining) {
+      segments.push(remaining);
+    }
+
+    let nextStreamPromise: Promise<Response> | null = startTtsStreamFetch(
+      segments[0],
+      voiceName,
+      controller.signal,
+    );
+
+    const timeline: TtsPlaybackTimeline = { nextStartTime: 0, hadAudioBefore: false };
+
+    for (let i = 0; i < segments.length; i++) {
+      if (controller.signal.aborted || playbackGeneration !== gen) return;
+      const curPromise = nextStreamPromise!;
+      nextStreamPromise =
+        i + 1 < segments.length
+          ? startTtsStreamFetch(segments[i + 1], voiceName, controller.signal)
+          : null;
+
+      await playTtsStreamResponse(curPromise, {
+        playbackId: id,
+        signal: controller.signal,
+        keepPlayingIdOnFinish: i + 1 < segments.length,
+        preserveScheduledOnStart: i > 0,
+        timeline,
+      });
+    }
+  } finally {
+    if (activeAbortController === controller) {
+      activeAbortController = null;
+    }
+    if (playbackGeneration === gen && activePlayingId === id) {
+      activePlayingId = null;
+      notifyPlaybackListeners();
+    }
+  }
+}
+
+export function startGlobalVoiceSessionLock(): number {
+  stopAllTtsPlayback();
+  playbackGeneration += 1;
+  activePlayingId = 'voice-mode';
+  notifyPlaybackListeners();
+  return playbackGeneration;
+}
+
+export function finishGlobalVoiceSessionLock(expectedGen?: number): void {
+  if (expectedGen !== undefined && playbackGeneration !== expectedGen) {
+    return;
+  }
+  stopAllTtsPlayback();
+}
+
+export interface PcmWavCollector {
+  markSpeechStarted: () => void;
+  finish: () => Blob | null;
+  dispose: () => void;
+}
+
+function downsampleAndEncodeWav(
+  chunks: Float32Array[],
+  totalSamples: number,
+  srcSampleRate: number,
+  peak: number,
+): Blob {
+  const merged = new Float32Array(totalSamples);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  const targetRate = srcSampleRate >= 16000 ? 16000 : Math.max(8000, Math.round(srcSampleRate));
+  let resampled: Float32Array;
+  if (srcSampleRate === targetRate) {
+    resampled = merged;
+  } else {
+    const ratio = srcSampleRate / targetRate;
+    const outLen = Math.max(1, Math.floor(totalSamples / ratio));
+    resampled = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const start = Math.floor(i * ratio);
+      let end = Math.ceil((i + 1) * ratio);
+      if (end <= start) end = start + 1;
+      if (end > totalSamples) end = totalSamples;
+      let sum = 0;
+      const count = end - start;
+      for (let j = start; j < end; j++) {
+        sum += merged[j];
+      }
+      resampled[i] = count > 0 ? sum / count : 0;
+    }
+  }
+
+  // Лёгкое выравнивание громкости для тихой речи без переусиления фонового шума
+  let gain = 1;
+  if (peak >= 0.005 && peak < 0.35) {
+    gain = Math.min(4.2, 0.55 / peak);
+  }
+
+  const dataBytes = resampled.length * 2;
+  const wavBuffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(wavBuffer);
+  const writeAscii = (pos: number, text: string) => {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint8(pos + i, text.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  for (let i = 0; i < resampled.length; i++) {
+    let s = resampled[i] * gain;
+    if (s > 0.96 || s < -0.96) {
+      s = Math.tanh(s);
+    }
+    const clamped = Math.max(-1, Math.min(1, s));
+    view.setInt16(44 + i * 2, Math.round(clamped * 32767), true);
+  }
+
+  return new Blob([wavBuffer], { type: 'audio/wav' });
+}
+
+export function createPcmWavCollector(
+  ctx: AudioContext,
+  source: MediaStreamAudioSourceNode,
+): PcmWavCollector | null {
+  if (typeof ctx.createScriptProcessor !== 'function') {
+    return null;
+  }
+
+  const srcRate = ctx.sampleRate || 48000;
+  const maxPreRollSamples = Math.round(srcRate * 1.4);
+  const keepBeforeSpeechSamples = Math.round(srcRate * 0.55);
+  const maxUtteranceSamples = Math.round(srcRate * 46);
+
+  let disposed = false;
+  let speechStarted = false;
+  let speechStartSample = 0;
+  let totalCapturedSamples = 0;
+
+  interface PcmSegment {
+    startSample: number;
+    data: Float32Array;
+    peak: number;
+  }
+  const segments: PcmSegment[] = [];
+  let queuedSamples = 0;
+
+  const processor = ctx.createScriptProcessor(4096, 1, 1);
+  const muteGain = ctx.createGain();
+  muteGain.gain.value = 0;
+
+  processor.onaudioprocess = (ev) => {
+    if (disposed) return;
+    const ch = ev.inputBuffer.getChannelData(0);
+    if (!ch || ch.length === 0) return;
+
+    const copy = new Float32Array(ch.length);
+    let segPeak = 0;
+    for (let i = 0; i < ch.length; i++) {
+      const v = ch[i];
+      copy[i] = v;
+      const a = v < 0 ? -v : v;
+      if (a > segPeak) segPeak = a;
+    }
+
+    segments.push({
+      startSample: totalCapturedSamples,
+      data: copy,
+      peak: segPeak,
+    });
+    totalCapturedSamples += copy.length;
+    queuedSamples += copy.length;
+
+    if (!speechStarted) {
+      while (segments.length > 1 && queuedSamples - segments[0].data.length > maxPreRollSamples) {
+        const dropped = segments.shift()!;
+        queuedSamples -= dropped.data.length;
+      }
+    } else if (queuedSamples > maxUtteranceSamples) {
+      while (segments.length > 1 && queuedSamples > maxUtteranceSamples) {
+        const dropped = segments.shift()!;
+        queuedSamples -= dropped.data.length;
+      }
+    }
+  };
+
+  source.connect(processor);
+  processor.connect(muteGain);
+  muteGain.connect(ctx.destination);
+
+  const disconnectAll = () => {
+    if (disposed) return;
+    disposed = true;
+    processor.onaudioprocess = null;
+    try {
+      source.disconnect(processor);
+    } catch {
+      // ignore
+    }
+    try {
+      processor.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      muteGain.disconnect();
+    } catch {
+      // ignore
+    }
+  };
+
+  return {
+    markSpeechStarted: () => {
+      if (speechStarted) return;
+      speechStarted = true;
+      speechStartSample = Math.max(0, totalCapturedSamples - keepBeforeSpeechSamples);
+      while (
+        segments.length > 1 &&
+        segments[0].startSample + segments[0].data.length < speechStartSample
+      ) {
+        const dropped = segments.shift()!;
+        queuedSamples -= dropped.data.length;
+      }
+    },
+    finish: () => {
+      disconnectAll();
+      if (segments.length === 0) return null;
+
+      const selected: Float32Array[] = [];
+      let selectedCount = 0;
+      let peak = 0;
+
+      for (const seg of segments) {
+        if (speechStarted && seg.startSample + seg.data.length <= speechStartSample) {
+          continue;
+        }
+        selected.push(seg.data);
+        selectedCount += seg.data.length;
+        if (seg.peak > peak) peak = seg.peak;
+      }
+
+      segments.length = 0;
+      if (selectedCount < Math.round(srcRate * 0.12) || peak < 0.00025) {
+        return null;
+      }
+      return downsampleAndEncodeWav(selected, selectedCount, srcRate, peak);
+    },
+    dispose: () => {
+      disconnectAll();
+      segments.length = 0;
+    },
+  };
+}
+
