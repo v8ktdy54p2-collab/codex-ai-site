@@ -1498,6 +1498,55 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  const setConsentCookies = (
+    req: Request,
+    res: Response,
+    value: string,
+    maxAgeSeconds: number,
+  ) => {
+    const https = isHttpsRequest(req);
+    const baseAttrs = https
+      ? `Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None`
+      : `Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Lax`;
+    res.setHeader('Set-Cookie', [
+      `codex_consent_p=${value}; ${baseAttrs}${https ? '; Partitioned' : ''}`,
+      `codex_consent_s=${value}; ${baseAttrs}`,
+    ]);
+  };
+
+  app.get('/api/consent', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cookies = parseCookies(req.headers.cookie);
+    const raw = cookies.codex_consent_p || cookies.codex_consent_s || '';
+    const match = /^p([01])c([01])$/.exec(raw);
+    if (!match) {
+      res.json({ privacyAccepted: false, cookieAccepted: false });
+      return;
+    }
+    const privacyAccepted = match[1] === '1';
+    const cookieAccepted = match[2] === '1';
+    if (privacyAccepted || cookieAccepted) {
+      setConsentCookies(req, res, `p${privacyAccepted ? '1' : '0'}c${cookieAccepted ? '1' : '0'}`, 60 * 60 * 24 * 365);
+    }
+    res.json({ privacyAccepted, cookieAccepted });
+  });
+
+  app.post('/api/consent', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = req.body as { privacyAccepted?: unknown; cookieAccepted?: unknown };
+    const cookies = parseCookies(req.headers.cookie);
+    const prevRaw = cookies.codex_consent_p || cookies.codex_consent_s || '';
+    const prevMatch = /^p([01])c([01])$/.exec(prevRaw);
+    const prevPrivacy = prevMatch?.[1] === '1';
+    const prevCookie = prevMatch?.[2] === '1';
+
+    const privacyAccepted = prevPrivacy || body?.privacyAccepted === true;
+    const cookieAccepted = prevCookie || body?.cookieAccepted === true;
+    const encoded = `p${privacyAccepted ? '1' : '0'}c${cookieAccepted ? '1' : '0'}`;
+    setConsentCookies(req, res, encoded, 60 * 60 * 24 * 365);
+    res.json({ ok: true, privacyAccepted, cookieAccepted });
+  });
+
   app.get('/api/auth/role', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const token = extractBearerToken(req);

@@ -610,4 +610,321 @@ export function getTabSessionId(): string {
   return memoryTabId;
 }
 
+const CONSENT_PRIVACY_STORAGE_KEY = 'codex_ai_privacy_accepted_v1';
+const CONSENT_COOKIE_STORAGE_KEY = 'codex_ai_cookie_accepted_v1';
+const CONSENT_BROWSER_COOKIE_NAME = 'codex_ai_consent';
+const CONSENT_LEGACY_COOKIE_NAME = 'codex_ai_cookie_consent';
+const IDB_CONSENT_KEY = 'consentState';
+const CACHE_CONSENT_NAME = 'codex_consent_mirror_v1';
+const CACHE_CONSENT_URL = '/__codex_consent_mirror_v1__.json';
+const CONSENT_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
+
+export interface ConsentPersistedState {
+  privacyAccepted: boolean;
+  cookieAccepted: boolean;
+}
+
+let lastServerConsentDigest = '';
+
+function encodeConsentFlag(state: ConsentPersistedState): string {
+  return `p${state.privacyAccepted ? '1' : '0'}c${state.cookieAccepted ? '1' : '0'}`;
+}
+
+function parseConsentEncoded(raw: string | undefined | null): ConsentPersistedState {
+  if (!raw) return { privacyAccepted: false, cookieAccepted: false };
+  const match = /^p([01])c([01])$/.exec(raw.trim());
+  if (!match) return { privacyAccepted: false, cookieAccepted: false };
+  return {
+    privacyAccepted: match[1] === '1',
+    cookieAccepted: match[2] === '1',
+  };
+}
+
+function readConsentFromBrowserCookie(): ConsentPersistedState {
+  if (typeof document === 'undefined') {
+    return { privacyAccepted: false, cookieAccepted: false };
+  }
+  try {
+    const rawCookies = document.cookie || '';
+    if (!rawCookies) return { privacyAccepted: false, cookieAccepted: false };
+    let privacyAccepted = false;
+    let cookieAccepted = false;
+    const parts = rawCookies.split(';');
+    for (const part of parts) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const name = part.slice(0, idx).trim();
+      const val = decodeURIComponent(part.slice(idx + 1).trim());
+      if (name === CONSENT_BROWSER_COOKIE_NAME) {
+        const parsed = parseConsentEncoded(val);
+        privacyAccepted = privacyAccepted || parsed.privacyAccepted;
+        cookieAccepted = cookieAccepted || parsed.cookieAccepted;
+      } else if (name === CONSENT_LEGACY_COOKIE_NAME && val === '1') {
+        cookieAccepted = true;
+      }
+    }
+    return { privacyAccepted, cookieAccepted };
+  } catch {
+    return { privacyAccepted: false, cookieAccepted: false };
+  }
+}
+
+function writeConsentToBrowserCookie(state: ConsentPersistedState): void {
+  if (typeof document === 'undefined') return;
+  try {
+    const isHttps =
+      typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    const attrs = isHttps
+      ? `Path=/; Max-Age=${CONSENT_MAX_AGE_SECONDS}; SameSite=None; Secure`
+      : `Path=/; Max-Age=${CONSENT_MAX_AGE_SECONDS}; SameSite=Lax`;
+    document.cookie = `${CONSENT_BROWSER_COOKIE_NAME}=${encodeConsentFlag(state)}; ${attrs}`;
+    if (state.cookieAccepted) {
+      document.cookie = `${CONSENT_LEGACY_COOKIE_NAME}=1; ${attrs}`;
+    }
+  } catch {
+    // ignore cookie errors
+  }
+}
+
+function writeConsentToLocalStorage(state: ConsentPersistedState): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (state.privacyAccepted) {
+      localStorage.setItem(CONSENT_PRIVACY_STORAGE_KEY, '1');
+    }
+    if (state.cookieAccepted) {
+      localStorage.setItem(CONSENT_COOKIE_STORAGE_KEY, '1');
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadConsentFromSyncStorage(): ConsentPersistedState {
+  let privacyAccepted = false;
+  let cookieAccepted = false;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (localStorage.getItem(CONSENT_PRIVACY_STORAGE_KEY) === '1') {
+        privacyAccepted = true;
+      }
+      if (localStorage.getItem(CONSENT_COOKIE_STORAGE_KEY) === '1') {
+        cookieAccepted = true;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  const fromCookie = readConsentFromBrowserCookie();
+  return {
+    privacyAccepted: privacyAccepted || fromCookie.privacyAccepted,
+    cookieAccepted: cookieAccepted || fromCookie.cookieAccepted,
+  };
+}
+
+async function saveConsentToIndexedDb(state: ConsentPersistedState): Promise<void> {
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(
+        {
+          privacyAccepted: state.privacyAccepted,
+          cookieAccepted: state.cookieAccepted,
+          updatedAt: Date.now(),
+        },
+        IDB_CONSENT_KEY,
+      );
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      cachedDbPromise = null;
+      resolve();
+    }
+  });
+}
+
+async function loadConsentFromIndexedDb(): Promise<ConsentPersistedState | null> {
+  const db = await openDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(IDB_CONSENT_KEY);
+      req.onsuccess = () => {
+        const res = req.result as { privacyAccepted?: unknown; cookieAccepted?: unknown } | undefined;
+        if (!res || typeof res !== 'object') {
+          resolve(null);
+          return;
+        }
+        resolve({
+          privacyAccepted: res.privacyAccepted === true,
+          cookieAccepted: res.cookieAccepted === true,
+        });
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      cachedDbPromise = null;
+      resolve(null);
+    }
+  });
+}
+
+async function saveConsentToCacheStorage(state: ConsentPersistedState): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  try {
+    const cache = await caches.open(CACHE_CONSENT_NAME);
+    const body = JSON.stringify({
+      privacyAccepted: state.privacyAccepted,
+      cookieAccepted: state.cookieAccepted,
+      updatedAt: Date.now(),
+    });
+    await cache.put(
+      CACHE_CONSENT_URL,
+      new Response(body, {
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+  } catch {
+    // ignore CacheStorage errors
+  }
+}
+
+async function loadConsentFromCacheStorage(): Promise<ConsentPersistedState | null> {
+  if (typeof caches === 'undefined') return null;
+  try {
+    const cache = await caches.open(CACHE_CONSENT_NAME);
+    const resp = await cache.match(CACHE_CONSENT_URL);
+    if (!resp) return null;
+    const data = (await resp.json()) as {
+      privacyAccepted?: unknown;
+      cookieAccepted?: unknown;
+    };
+    return {
+      privacyAccepted: data?.privacyAccepted === true,
+      cookieAccepted: data?.cookieAccepted === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchConsentFromServer(timeoutMs: number): Promise<ConsentPersistedState | null> {
+  if (typeof fetch === 'undefined') return null;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch('/api/consent', {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      privacyAccepted?: unknown;
+      cookieAccepted?: unknown;
+    };
+    return {
+      privacyAccepted: data?.privacyAccepted === true,
+      cookieAccepted: data?.cookieAccepted === true,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function postConsentToServer(state: ConsentPersistedState): Promise<void> {
+  if (typeof fetch === 'undefined') return;
+  const digest = encodeConsentFlag(state);
+  if (digest === 'p0c0' || lastServerConsentDigest === digest) return;
+  try {
+    const res = await fetch('/api/consent', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        privacyAccepted: state.privacyAccepted,
+        cookieAccepted: state.cookieAccepted,
+      }),
+    });
+    if (res.ok) {
+      lastServerConsentDigest = digest;
+    }
+  } catch {
+    // ignore network errors
+  }
+}
+
+export async function saveConsentStatePersistent(
+  state: ConsentPersistedState,
+  options?: { syncServer?: boolean },
+): Promise<ConsentPersistedState> {
+  const existingSync = loadConsentFromSyncStorage();
+  const merged: ConsentPersistedState = {
+    privacyAccepted: existingSync.privacyAccepted || state.privacyAccepted,
+    cookieAccepted: existingSync.cookieAccepted || state.cookieAccepted,
+  };
+  writeConsentToLocalStorage(merged);
+  writeConsentToBrowserCookie(merged);
+  const tasks: Promise<unknown>[] = [
+    saveConsentToIndexedDb(merged),
+    saveConsentToCacheStorage(merged),
+  ];
+  if (options?.syncServer !== false && (merged.privacyAccepted || merged.cookieAccepted)) {
+    tasks.push(postConsentToServer(merged));
+  }
+  await Promise.allSettled(tasks);
+  return merged;
+}
+
+export async function loadConsentStatePersistent(
+  timeoutMs = 2000,
+): Promise<ConsentPersistedState> {
+  const syncState = loadConsentFromSyncStorage();
+  const [idbState, cacheState, serverState] = await Promise.all([
+    loadConsentFromIndexedDb(),
+    loadConsentFromCacheStorage(),
+    fetchConsentFromServer(timeoutMs),
+  ]);
+
+  const merged: ConsentPersistedState = {
+    privacyAccepted:
+      syncState.privacyAccepted ||
+      Boolean(idbState?.privacyAccepted) ||
+      Boolean(cacheState?.privacyAccepted) ||
+      Boolean(serverState?.privacyAccepted),
+    cookieAccepted:
+      syncState.cookieAccepted ||
+      Boolean(idbState?.cookieAccepted) ||
+      Boolean(cacheState?.cookieAccepted) ||
+      Boolean(serverState?.cookieAccepted),
+  };
+
+  if (merged.privacyAccepted || merged.cookieAccepted) {
+    const serverMatches =
+      serverState?.privacyAccepted === merged.privacyAccepted &&
+      serverState?.cookieAccepted === merged.cookieAccepted;
+    if (serverMatches) {
+      lastServerConsentDigest = encodeConsentFlag(merged);
+    }
+    const localMissing =
+      syncState.privacyAccepted !== merged.privacyAccepted ||
+      syncState.cookieAccepted !== merged.cookieAccepted ||
+      idbState?.privacyAccepted !== merged.privacyAccepted ||
+      idbState?.cookieAccepted !== merged.cookieAccepted ||
+      cacheState?.privacyAccepted !== merged.privacyAccepted ||
+      cacheState?.cookieAccepted !== merged.cookieAccepted;
+    if (localMissing || !serverMatches) {
+      await saveConsentStatePersistent(merged, { syncServer: !serverMatches });
+    }
+  }
+
+  return merged;
+}
+
 

@@ -233,6 +233,14 @@
           "type": "boolean",
           "description": "Whether TTS voice readout of assistant responses is enabled."
         },
+        "privacyAccepted": {
+          "type": "boolean",
+          "description": "Whether the user has accepted the privacy policy."
+        },
+        "cookieAccepted": {
+          "type": "boolean",
+          "description": "Whether the user has accepted essential cookie and local storage usage."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

@@ -81,10 +81,13 @@ import {
   getTabSessionId,
   hasFirebaseAuthSessionInLocalStorage,
   loadActiveIdFromIndexedDb,
+  loadConsentFromSyncStorage,
+  loadConsentStatePersistent,
   loadConversationsFromIndexedDb,
   loadMemoriesFromIndexedDb,
   restoreFirebaseAuthSessionFromIndexedDb,
   saveActiveIdToIndexedDb,
+  saveConsentStatePersistent,
   saveConversationsToIndexedDb,
   saveMemoriesToIndexedDb,
 } from './utils/localPersistence';
@@ -106,16 +109,6 @@ const STORAGE_SETTINGS_KEY = 'codex_ai_settings_v2';
 const STORAGE_MODEL_KEY = 'codex_ai_model_v3';
 const STORAGE_MEMORIES_KEY = 'codex_ai_memories_v1';
 const SESSION_ROLE_CACHE_KEY = 'codex_ai_role_hint_v1';
-const STORAGE_PRIVACY_CONSENT_KEY = 'codex_ai_privacy_accepted_v1';
-const STORAGE_COOKIE_CONSENT_KEY = 'codex_ai_cookie_accepted_v1';
-
-function readStoredConsentFlag(key: string): boolean {
-  try {
-    return localStorage.getItem(key) === '1';
-  } catch {
-    return false;
-  }
-}
 
 const DEFAULT_SETTINGS: ChatSettings = {
   systemPrompt: '',
@@ -364,11 +357,12 @@ export default function App() {
   const [voiceModeOpen, setVoiceModeOpen] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
 
-  const [privacyAccepted, setPrivacyAccepted] = useState<boolean>(() =>
-    readStoredConsentFlag(STORAGE_PRIVACY_CONSENT_KEY),
+  const initialSyncConsent = useMemo(() => loadConsentFromSyncStorage(), []);
+  const [privacyAccepted, setPrivacyAccepted] = useState<boolean>(
+    initialSyncConsent.privacyAccepted,
   );
-  const [cookieAccepted, setCookieAccepted] = useState<boolean>(() =>
-    readStoredConsentFlag(STORAGE_COOKIE_CONSENT_KEY),
+  const [cookieAccepted, setCookieAccepted] = useState<boolean>(
+    initialSyncConsent.cookieAccepted,
   );
   const [consentModalOpen, setConsentModalOpen] = useState(false);
   const [consentStep, setConsentStep] = useState<ConsentStep>('privacy');
@@ -378,8 +372,114 @@ export default function App() {
   const cookieAcceptedRef = useRef(cookieAccepted);
   cookieAcceptedRef.current = cookieAccepted;
   const pendingConsentActionRef = useRef<(() => void) | null>(null);
+  const consentHydratedRef = useRef(
+    initialSyncConsent.privacyAccepted && initialSyncConsent.cookieAccepted,
+  );
+  const consentHydrationPromiseRef = useRef<Promise<{
+    privacyAccepted: boolean;
+    cookieAccepted: boolean;
+  }> | null>(null);
+  const cloudConsentPushKeyRef = useRef<string>('');
+  const cloudConsentStateRef = useRef<{
+    uid: string;
+    privacyAccepted: boolean;
+    cookieAccepted: boolean;
+  } | null>(null);
 
   const consentAccepted = privacyAccepted && cookieAccepted;
+
+  const pushConsentToCloudIfNeeded = useCallback(
+    (uid: string, privacy: boolean, cookie: boolean, force = false) => {
+      if (!uid || (!privacy && !cookie)) return;
+      const cloudKnown =
+        cloudConsentStateRef.current?.uid === uid ? cloudConsentStateRef.current : null;
+      const mergedPrivacy = privacy || Boolean(cloudKnown?.privacyAccepted);
+      const mergedCookie = cookie || Boolean(cloudKnown?.cookieAccepted);
+      if (
+        !force &&
+        cloudKnown &&
+        cloudKnown.privacyAccepted === mergedPrivacy &&
+        cloudKnown.cookieAccepted === mergedCookie
+      ) {
+        return;
+      }
+      const key = `${uid}:${mergedPrivacy ? '1' : '0'}${mergedCookie ? '1' : '0'}`;
+      if (!force && cloudConsentPushKeyRef.current === key) return;
+      cloudConsentPushKeyRef.current = key;
+      cloudConsentStateRef.current = {
+        uid,
+        privacyAccepted: mergedPrivacy,
+        cookieAccepted: mergedCookie,
+      };
+      void saveUserSettingsInCloud(uid, {
+        privacyAccepted: mergedPrivacy,
+        cookieAccepted: mergedCookie,
+      }).catch(() => {
+        if (cloudConsentPushKeyRef.current === key) {
+          cloudConsentPushKeyRef.current = '';
+        }
+      });
+    },
+    [],
+  );
+
+  const applyMergedConsent = useCallback(
+    (nextPrivacy: boolean, nextCookie: boolean, syncCloud = true) => {
+      const mergedPrivacy = privacyAcceptedRef.current || nextPrivacy;
+      const mergedCookie = cookieAcceptedRef.current || nextCookie;
+      const changed =
+        mergedPrivacy !== privacyAcceptedRef.current ||
+        mergedCookie !== cookieAcceptedRef.current;
+
+      privacyAcceptedRef.current = mergedPrivacy;
+      cookieAcceptedRef.current = mergedCookie;
+
+      if (changed) {
+        setPrivacyAccepted(mergedPrivacy);
+        setCookieAccepted(mergedCookie);
+      }
+
+      if (mergedPrivacy && mergedCookie) {
+        consentHydratedRef.current = true;
+      }
+
+      if (mergedPrivacy || mergedCookie) {
+        void saveConsentStatePersistent({
+          privacyAccepted: mergedPrivacy,
+          cookieAccepted: mergedCookie,
+        });
+        if (syncCloud) {
+          const uid = auth.currentUser?.uid;
+          if (uid) {
+            pushConsentToCloudIfNeeded(uid, mergedPrivacy, mergedCookie, true);
+          }
+        }
+      }
+    },
+    [pushConsentToCloudIfNeeded],
+  );
+
+  useEffect(() => {
+    let active = true;
+    const promise = loadConsentStatePersistent(2000).then((loaded) => {
+      if (!active) return loaded;
+      consentHydratedRef.current = true;
+      const mergedPrivacy = privacyAcceptedRef.current || loaded.privacyAccepted;
+      const mergedCookie = cookieAcceptedRef.current || loaded.cookieAccepted;
+      if (mergedPrivacy || mergedCookie) {
+        applyMergedConsent(mergedPrivacy, mergedCookie, false);
+        const uid = auth.currentUser?.uid;
+        if (uid && cloudConsentStateRef.current?.uid === uid) {
+          pushConsentToCloudIfNeeded(uid, mergedPrivacy, mergedCookie, false);
+        }
+      }
+      return { privacyAccepted: mergedPrivacy, cookieAccepted: mergedCookie };
+    });
+    consentHydrationPromiseRef.current = promise;
+    return () => {
+      active = false;
+    };
+  }, [applyMergedConsent, pushConsentToCloudIfNeeded]);
 
   const ensureUserConsent = useCallback((deferredAction?: () => void): boolean => {
     if (privacyAcceptedRef.current && cookieAcceptedRef.current) {
@@ -388,35 +488,34 @@ export default function App() {
     if (deferredAction) {
       pendingConsentActionRef.current = deferredAction;
     }
+    if (!consentHydratedRef.current && consentHydrationPromiseRef.current) {
+      void consentHydrationPromiseRef.current.then((resolved) => {
+        if (
+          (privacyAcceptedRef.current && cookieAcceptedRef.current) ||
+          (resolved.privacyAccepted && resolved.cookieAccepted)
+        ) {
+          const pending = pendingConsentActionRef.current;
+          pendingConsentActionRef.current = null;
+          pending?.();
+          return;
+        }
+        setConsentStep(privacyAcceptedRef.current ? 'cookies' : 'privacy');
+        setConsentModalOpen(true);
+      });
+      return false;
+    }
     setConsentStep(privacyAcceptedRef.current ? 'cookies' : 'privacy');
     setConsentModalOpen(true);
     return false;
   }, []);
 
   const handleAcceptPrivacy = useCallback(() => {
-    privacyAcceptedRef.current = true;
-    setPrivacyAccepted(true);
-    try {
-      localStorage.setItem(STORAGE_PRIVACY_CONSENT_KEY, '1');
-    } catch {
-      // ignore storage errors
-    }
+    applyMergedConsent(true, cookieAcceptedRef.current, true);
     setConsentStep('cookies');
-  }, []);
+  }, [applyMergedConsent]);
 
   const handleAcceptCookies = useCallback(() => {
-    cookieAcceptedRef.current = true;
-    setCookieAccepted(true);
-    try {
-      localStorage.setItem(STORAGE_COOKIE_CONSENT_KEY, '1');
-    } catch {
-      // ignore storage errors
-    }
-    try {
-      document.cookie = 'codex_ai_cookie_consent=1; Path=/; Max-Age=31536000; SameSite=Lax';
-    } catch {
-      // ignore cookie errors
-    }
+    applyMergedConsent(true, true, true);
     setConsentModalOpen(false);
     const pending = pendingConsentActionRef.current;
     pendingConsentActionRef.current = null;
@@ -425,7 +524,7 @@ export default function App() {
     } else {
       setComposerFocusSignal((n) => n + 1);
     }
-  }, []);
+  }, [applyMergedConsent]);
 
   const handleCloseConsentModal = useCallback(() => {
     pendingConsentActionRef.current = null;
@@ -950,6 +1049,24 @@ export default function App() {
       uid,
       (cloudData) => {
         cloudSettingsHydratedRef.current = true;
+        const cloudPrivacy = cloudData?.settings.privacyAccepted === true;
+        const cloudCookie = cloudData?.settings.cookieAccepted === true;
+        cloudConsentStateRef.current = {
+          uid,
+          privacyAccepted: cloudPrivacy,
+          cookieAccepted: cloudCookie,
+        };
+        if (cloudPrivacy || cloudCookie) {
+          applyMergedConsent(cloudPrivacy, cloudCookie, false);
+        }
+        const localPrivacy = privacyAcceptedRef.current;
+        const localCookie = cookieAcceptedRef.current;
+        if (
+          (localPrivacy && !cloudPrivacy) ||
+          (localCookie && !cloudCookie)
+        ) {
+          pushConsentToCloudIfNeeded(uid, localPrivacy, localCookie, false);
+        }
         if (!cloudData) return;
         setSettings(cloudData.settings);
         if (
@@ -975,7 +1092,7 @@ export default function App() {
       unsubMemories();
       unsubSettings();
     };
-  }, [user, hydrateUnloadedCloudConversations]);
+  }, [user, hydrateUnloadedCloudConversations, applyMergedConsent, pushConsentToCloudIfNeeded]);
 
   useEffect(() => {
     if (!user || !activeId) return;

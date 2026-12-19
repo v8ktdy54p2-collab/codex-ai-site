@@ -80,6 +80,8 @@ export interface ChatSettings {
   voiceName?: VoiceName;
   voiceInputEnabled?: boolean;
   voiceOutputEnabled?: boolean;
+  privacyAccepted?: boolean;
+  cookieAccepted?: boolean;
 }
 
 export type UserRole = 'user' | 'developer';

@@ -406,6 +406,8 @@ export function subscribeUserSettings(
             typeof d.voiceInputEnabled === 'boolean' ? d.voiceInputEnabled : true,
           voiceOutputEnabled:
             typeof d.voiceOutputEnabled === 'boolean' ? d.voiceOutputEnabled : true,
+          privacyAccepted: d.privacyAccepted === true ? true : undefined,
+          cookieAccepted: d.cookieAccepted === true ? true : undefined,
         },
         activeConversationId:
           typeof d.activeConversationId === 'string' ? d.activeConversationId : '',
@@ -660,6 +662,8 @@ export async function saveUserSettingsInCloud(
     voiceName?: ChatSettings['voiceName'];
     voiceInputEnabled?: boolean;
     voiceOutputEnabled?: boolean;
+    privacyAccepted?: boolean;
+    cookieAccepted?: boolean;
     activeConversationId?: string;
   },
 ): Promise<void> {
@@ -671,7 +675,7 @@ export async function saveUserSettingsInCloud(
       const safeActive = updates.activeConversationId
         ? sanitizeFirestoreId(updates.activeConversationId)
         : '';
-      await setDoc(ref, {
+      const payload: Record<string, unknown> = {
         userId: uid,
         systemPrompt: (updates.systemPrompt ?? '').slice(0, 4000),
         thinkingLevel: updates.thinkingLevel ?? 'LOW',
@@ -685,7 +689,14 @@ export async function saveUserSettingsInCloud(
         activeConversationId: safeActive,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (typeof updates.privacyAccepted === 'boolean') {
+        payload.privacyAccepted = updates.privacyAccepted;
+      }
+      if (typeof updates.cookieAccepted === 'boolean') {
+        payload.cookieAccepted = updates.cookieAccepted;
+      }
+      await setDoc(ref, payload);
       return;
     }
 
@@ -718,6 +729,12 @@ export async function saveUserSettingsInCloud(
     }
     if (updates.voiceOutputEnabled !== undefined) {
       patch.voiceOutputEnabled = Boolean(updates.voiceOutputEnabled);
+    }
+    if (updates.privacyAccepted !== undefined) {
+      patch.privacyAccepted = Boolean(updates.privacyAccepted);
+    }
+    if (updates.cookieAccepted !== undefined) {
+      patch.cookieAccepted = Boolean(updates.cookieAccepted);
     }
     if (updates.activeConversationId !== undefined) {
       patch.activeConversationId = updates.activeConversationId

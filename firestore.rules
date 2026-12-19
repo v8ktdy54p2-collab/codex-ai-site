@@ -112,7 +112,7 @@ service cloud.firestore {
 
     function isValidSettings(data, userId) {
       return data.keys().hasAll(['userId', 'systemPrompt', 'thinkingLevel', 'activeConversationId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'systemPrompt', 'thinkingLevel', 'activeConversationId', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'systemPrompt', 'thinkingLevel', 'activeConversationId', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'privacyAccepted', 'cookieAccepted', 'createdAt', 'updatedAt'])
         && data.userId is string && data.userId == userId && data.userId == request.auth.uid
         && data.systemPrompt is string && data.systemPrompt.size() <= 4000
         && data.thinkingLevel is string && data.thinkingLevel in ['LOW', 'MEDIUM', 'HIGH', 'XHIGH']
@@ -125,6 +125,8 @@ service cloud.firestore {
         && (!('voiceName' in data) || (data.voiceName is string && data.voiceName in ['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']))
         && (!('voiceInputEnabled' in data) || data.voiceInputEnabled is bool)
         && (!('voiceOutputEnabled' in data) || data.voiceOutputEnabled is bool)
+        && (!('privacyAccepted' in data) || data.privacyAccepted is bool)
+        && (!('cookieAccepted' in data) || data.cookieAccepted is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -331,7 +333,10 @@ service cloud.firestore {
         && (
           incoming().diff(existing()).affectedKeys().hasOnly(['activeConversationId', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['memoryEnabled', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['systemPrompt', 'thinkingLevel', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'activeConversationId', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['privacyAccepted', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['cookieAccepted', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['privacyAccepted', 'cookieAccepted', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['systemPrompt', 'thinkingLevel', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'privacyAccepted', 'cookieAccepted', 'activeConversationId', 'updatedAt'])
         );
 
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && settingId == 'preferences';
