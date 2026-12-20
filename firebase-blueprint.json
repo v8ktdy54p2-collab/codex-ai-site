@@ -155,6 +155,10 @@
           "type": "array",
           "description": "Bounded list of web source citations used to ground the assistant reply (up to 8)."
         },
+        "generatedFiles": {
+          "type": "array",
+          "description": "Bounded list of real downloadable files created and attached by the assistant (up to 5)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -469,6 +473,101 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SandboxSimulation": {
+      "title": "SandboxSimulation",
+      "description": "User-saved interactive AI Sandbox simulation (3D Three.js or 2D Canvas).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document identifier matching the Firestore doc ID.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the simulation.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "description": "Short description of the simulation and physics model.",
+          "minLength": 0,
+          "maxLength": 600
+        },
+        "category": {
+          "type": "string",
+          "enum": ["space", "physics", "mechanics", "city", "lab", "nature", "custom"],
+          "description": "Simulation category."
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["threejs", "canvas2d"],
+          "description": "Rendering engine used by the simulation."
+        },
+        "code": {
+          "type": "string",
+          "description": "Self-contained HTML/JS simulation code executed inside a sandboxed iframe.",
+          "minLength": 1,
+          "maxLength": 120000
+        },
+        "paramsJson": {
+          "type": "string",
+          "description": "JSON-serialized SandboxParam array defining interactive controls.",
+          "minLength": 2,
+          "maxLength": 12000
+        },
+        "actionLabel": {
+          "type": "string",
+          "description": "Optional trigger button label for instant simulation actions.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "tips": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "description": "Suggested follow-up questions or modification commands (max 6)."
+        },
+        "version": {
+          "type": "integer",
+          "description": "Revision counter starting at 1."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the simulation was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the simulation was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "title",
+        "description",
+        "category",
+        "engine",
+        "code",
+        "paramsJson",
+        "tips",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -491,6 +590,10 @@
     "/users/{userId}/memories/{memoryId}": {
       "schema": { "$ref": "#/entities/MemoryItem" },
       "description": "Cross-chat memory facts belonging to a specific authenticated user."
+    },
+    "/users/{userId}/sandboxes/{sandboxId}": {
+      "schema": { "$ref": "#/entities/SandboxSimulation" },
+      "description": "Interactive AI Sandbox simulations belonging to a specific authenticated user."
     },
     "/accountPresence/{userId}": {
       "schema": { "$ref": "#/entities/AccountPresence" },

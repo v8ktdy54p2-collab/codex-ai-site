@@ -45,6 +45,8 @@ import { normalizeVoiceName } from './constants/voices';
 import type {
   ChatSettings,
   Conversation,
+  GeneratedFileFormat,
+  GeneratedFileMetadata,
   MemoryItem,
   Message,
   MessageSource,
@@ -266,7 +268,67 @@ function buildMessagePayload(
   if (cleanSources.length > 0) {
     payload.sources = cleanSources;
   }
+  const cleanGenFiles = sanitizeGeneratedFilesForCloud(msg.generatedFiles);
+  if (cleanGenFiles.length > 0) {
+    payload.generatedFiles = cleanGenFiles;
+  }
   return payload;
+}
+
+const VALID_GENERATED_FORMATS = new Set<GeneratedFileFormat>([
+  'docx',
+  'pdf',
+  'pdf_presentation',
+  'txt',
+  'rtf',
+  'md',
+  'pptx',
+  'xlsx',
+  'csv',
+  'ods',
+  'html',
+  'json',
+  'xml',
+]);
+
+function sanitizeGeneratedFilesForCloud(raw?: unknown): GeneratedFileMetadata[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: GeneratedFileMetadata[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 80) : '';
+    const format = typeof obj.format === 'string' ? (obj.format as GeneratedFileFormat) : null;
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id) || !format || !VALID_GENERATED_FORMATS.has(format)) {
+      continue;
+    }
+    const filename = (typeof obj.filename === 'string' ? obj.filename.trim() : 'file').slice(0, 180) || 'file';
+    const mimeType =
+      (typeof obj.mimeType === 'string' ? obj.mimeType.trim() : 'application/octet-stream').slice(0, 120) ||
+      'application/octet-stream';
+    const size = Math.max(0, Math.min(52428800, Math.round(Number(obj.size) || 0)));
+    const title = (typeof obj.title === 'string' ? obj.title.trim() : filename).slice(0, 200) || filename;
+    const summary = (typeof obj.summary === 'string' ? obj.summary.trim() : '').slice(0, 400);
+    const version = Math.max(1, Math.min(999, Math.round(Number(obj.version) || 1)));
+    const downloadToken = (typeof obj.downloadToken === 'string' ? obj.downloadToken.trim() : '').slice(0, 128);
+    const pageCount = Math.max(0, Math.min(1000, Math.round(Number(obj.pageCount) || 0)));
+    cleaned.push({
+      id,
+      filename,
+      format,
+      mimeType,
+      size,
+      title,
+      summary,
+      version,
+      downloadToken,
+      pageCount,
+      hasCharts: Boolean(obj.hasCharts),
+      hasImages: Boolean(obj.hasImages),
+    });
+    if (cleaned.length >= 5) break;
+  }
+  return cleaned;
 }
 
 export function subscribeUserConversations(
@@ -328,6 +390,7 @@ export function subscribeConversationMessages(
           ? (d.attachmentNames as unknown[]).filter((n): n is string => typeof n === 'string')
           : [];
         const sources = sanitizeSourcesForCloud(d.sources);
+        const generatedFiles = sanitizeGeneratedFilesForCloud(d.generatedFiles);
         return {
           id: typeof d.id === 'string' ? d.id : docSnap.id,
           role: d.role === 'assistant' ? 'assistant' : 'user',
@@ -336,6 +399,7 @@ export function subscribeConversationMessages(
           error: Boolean(d.error),
           model: typeof d.model === 'string' ? d.model : undefined,
           sources: sources.length > 0 ? sources : undefined,
+          generatedFiles: generatedFiles.length > 0 ? generatedFiles : undefined,
           attachments:
             names.length > 0
               ? names.map((name, idx) => ({
@@ -516,6 +580,10 @@ export async function saveAssistantMessageInCloud(
       const cleanSources = sanitizeSourcesForCloud(msg.sources);
       if (cleanSources.length > 0) {
         updatePayload.sources = cleanSources;
+      }
+      const cleanGenFiles = sanitizeGeneratedFilesForCloud(msg.generatedFiles);
+      if (cleanGenFiles.length > 0) {
+        updatePayload.generatedFiles = cleanGenFiles;
       }
       await updateDoc(msgRef, updatePayload);
     } else {
@@ -1203,3 +1271,138 @@ export async function saveDeveloperCloudCharacterConfig(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+const VALID_SANDBOX_CATEGORIES = new Set<import('./types/sandbox').SandboxCategory>([
+  'space',
+  'physics',
+  'mechanics',
+  'city',
+  'lab',
+  'nature',
+  'custom',
+]);
+
+function parseSandboxParamsJson(raw: unknown): import('./types/sandbox').SandboxParam[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as import('./types/sandbox').SandboxParam[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeUserSandboxes(
+  uid: string,
+  onData: (simulations: import('./types/sandbox').SandboxSimulation[]) => void,
+  onError?: (err: Error) => void,
+): Unsubscribe {
+  const path = `users/${uid}/sandboxes`;
+  const q = query(collection(db, 'users', uid, 'sandboxes'), where('userId', '==', uid));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const now = Date.now();
+      const list: import('./types/sandbox').SandboxSimulation[] = snapshot.docs
+        .map((docSnap) => {
+          const d = docSnap.data();
+          const code = typeof d.code === 'string' ? d.code : '';
+          if (!code) return null;
+          const catRaw = typeof d.category === 'string' ? d.category : 'custom';
+          const category = VALID_SANDBOX_CATEGORIES.has(
+            catRaw as import('./types/sandbox').SandboxCategory,
+          )
+            ? (catRaw as import('./types/sandbox').SandboxCategory)
+            : 'custom';
+          const engine: import('./types/sandbox').SandboxEngine =
+            d.engine === 'canvas2d' ? 'canvas2d' : 'threejs';
+          const tips = Array.isArray(d.tips)
+            ? (d.tips as unknown[]).filter((t): t is string => typeof t === 'string').slice(0, 6)
+            : [];
+          const sim: import('./types/sandbox').SandboxSimulation = {
+            id: typeof d.id === 'string' ? d.id : docSnap.id,
+            title: typeof d.title === 'string' && d.title ? d.title : 'Симуляция',
+            description: typeof d.description === 'string' ? d.description : '',
+            category,
+            engine,
+            code,
+            params: parseSandboxParamsJson(d.paramsJson),
+            actionLabel: typeof d.actionLabel === 'string' && d.actionLabel ? d.actionLabel : undefined,
+            tips,
+            version: typeof d.version === 'number' && Number.isFinite(d.version) ? Math.max(1, Math.floor(d.version)) : 1,
+            createdAt: toMillis(d.createdAt, now),
+            updatedAt: toMillis(d.updatedAt, now),
+          };
+          return sim;
+        })
+        .filter((s): s is import('./types/sandbox').SandboxSimulation => s !== null);
+      list.sort((a, b) => b.updatedAt - a.updatedAt);
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    },
+  );
+}
+
+export async function saveSandboxInCloud(
+  uid: string,
+  sim: import('./types/sandbox').SandboxSimulation,
+): Promise<void> {
+  const safeId = sanitizeFirestoreId(sim.id);
+  const path = `users/${uid}/sandboxes/${safeId}`;
+  const ref = doc(db, 'users', uid, 'sandboxes', safeId);
+  const paramsJson = JSON.stringify(sim.params || []).slice(0, 12000);
+  const tips = (sim.tips || [])
+    .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    .map((t) => t.trim().slice(0, 160))
+    .slice(0, 6);
+  const payload: Record<string, unknown> = {
+    id: safeId,
+    userId: uid,
+    title: (sim.title || 'Симуляция').trim().slice(0, 120) || 'Симуляция',
+    description: (sim.description || '').trim().slice(0, 600),
+    category: VALID_SANDBOX_CATEGORIES.has(sim.category) ? sim.category : 'custom',
+    engine: sim.engine === 'canvas2d' ? 'canvas2d' : 'threejs',
+    code: (sim.code || '').slice(0, 120000),
+    paramsJson,
+    tips,
+    version: Math.max(1, Math.floor(Number(sim.version) || 1)),
+    updatedAt: serverTimestamp(),
+  };
+  if (sim.actionLabel && sim.actionLabel.trim()) {
+    payload.actionLabel = sim.actionLabel.trim().slice(0, 80);
+  }
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const updatePayload = { ...payload };
+      delete updatePayload.id;
+      delete updatePayload.userId;
+      await updateDoc(ref, updatePayload);
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteSandboxInCloud(uid: string, sandboxId: string): Promise<void> {
+  const safeId = sanitizeFirestoreId(sandboxId);
+  const path = `users/${uid}/sandboxes/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'sandboxes', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

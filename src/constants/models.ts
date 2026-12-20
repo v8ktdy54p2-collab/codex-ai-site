@@ -53,11 +53,11 @@ export const MAX_IMAGE_DOC_BYTES = 20 * 1024 * 1024; // 20 МБ
 export const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 МБ
 
 export const ACCEPTED_FILE_INPUT =
-  'image/*,video/*,.pdf,.txt,.md,.csv,.json,.log,.docx,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  'image/*,video/*,.pdf,.txt,.md,.csv,.json,.xml,.html,.htm,.rtf,.log,.docx,application/pdf,text/plain,text/xml,application/xml,text/html,application/rtf,application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'heic', 'heif']);
 const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'avi', 'mpeg', 'mpg', '3gp']);
-const DOC_EXTS = new Set(['pdf', 'txt', 'md', 'csv', 'json', 'log', 'docx']);
+const DOC_EXTS = new Set(['pdf', 'txt', 'md', 'csv', 'json', 'xml', 'html', 'htm', 'rtf', 'log', 'docx']);
 
 export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} Б`;

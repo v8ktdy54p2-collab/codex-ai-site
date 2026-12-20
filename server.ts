@@ -11,6 +11,25 @@ import { fileURLToPath } from 'url';
 import multer from 'multer';
 import mammoth from 'mammoth';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  canAccessGeneratedFile,
+  createContentDisposition,
+  isValidGeneratedFileId,
+  loadGeneratedFileBuffer,
+  loadGeneratedFileMeta,
+} from './server/fileStore.ts';
+import {
+  detectFileIntent,
+  generateOrEditFiles,
+  type PreviousFileRef,
+} from './server/fileGenerator.ts';
+import {
+  askAboutSimulation,
+  generateOrEditSimulation,
+  repairSimulation,
+  type SandboxAskHistoryItem,
+  type SandboxSimulationPayload,
+} from './server/sandboxGenerator.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,7 +63,7 @@ const VIDEO_EXT_MIME: Record<string, string> = {
   '.3gp': 'video/3gpp',
 };
 
-const TEXT_EXTENSIONS = new Set(['.txt', '.md', '.csv', '.json', '.log']);
+const TEXT_EXTENSIONS = new Set(['.txt', '.md', '.csv', '.json', '.xml', '.html', '.htm', '.rtf', '.log']);
 
 interface IncomingMessage {
   role: 'user' | 'assistant';
@@ -1547,6 +1566,206 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, privacyAccepted, cookieAccepted });
   });
 
+  const VISITOR_FILE_SID_COOKIE = 'codex_files_sid';
+  const getVisitorFileSid = (req: Request): string | null => {
+    const cookies = parseCookies(req.headers.cookie);
+    const val = cookies[VISITOR_FILE_SID_COOKIE];
+    return val && /^[a-f0-9]{32,64}$/.test(val) ? val : null;
+  };
+  const ensureVisitorFileSid = (req: Request, res: Response): string => {
+    const existing = getVisitorFileSid(req);
+    if (existing) return existing;
+    const created = crypto.randomBytes(16).toString('hex');
+    const https = isHttpsRequest(req);
+    const attrs = https
+      ? `Path=/; Max-Age=${60 * 60 * 24 * 365}; HttpOnly; Secure; SameSite=None; Partitioned`
+      : `Path=/; Max-Age=${60 * 60 * 24 * 365}; HttpOnly; SameSite=Lax`;
+    const prevHeader = res.getHeader('Set-Cookie');
+    const newCookie = `${VISITOR_FILE_SID_COOKIE}=${created}; ${attrs}`;
+    if (!prevHeader) {
+      res.setHeader('Set-Cookie', newCookie);
+    } else if (Array.isArray(prevHeader)) {
+      res.setHeader('Set-Cookie', [...prevHeader, newCookie]);
+    } else {
+      res.setHeader('Set-Cookie', [String(prevHeader), newCookie]);
+    }
+    return created;
+  };
+
+  app.get('/api/files/:id/download', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const id = String(req.params.id || '').trim();
+    if (!isValidGeneratedFileId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор файла.' });
+      return;
+    }
+    const record = loadGeneratedFileMeta(id);
+    if (!record) {
+      res.status(404).json({ error: 'Файл не найден или срок его хранения истёк.' });
+      return;
+    }
+    const tokenParam = typeof req.query.t === 'string' ? req.query.t.trim() : null;
+    const bearer = extractBearerToken(req);
+    const verified = bearer ? await verifyFirebaseIdToken(bearer) : null;
+    const visitorSid = getVisitorFileSid(req);
+
+    if (
+      !canAccessGeneratedFile(record, {
+        token: tokenParam,
+        verifiedUid: verified?.uid ?? null,
+        visitorSid,
+      })
+    ) {
+      res.status(403).json({ error: 'Нет доступа к этому файлу.' });
+      return;
+    }
+
+    const buf = loadGeneratedFileBuffer(record);
+    if (!buf) {
+      res.status(404).json({ error: 'Содержимое файла недоступно на сервере.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', record.mimeType);
+    res.setHeader('Content-Length', String(buf.length));
+    res.setHeader('Content-Disposition', createContentDisposition(record.filename));
+    res.send(buf);
+  });
+
+  app.get('/api/files/:id/preview', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const id = String(req.params.id || '').trim();
+    if (!isValidGeneratedFileId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор файла.' });
+      return;
+    }
+    const record = loadGeneratedFileMeta(id);
+    if (!record) {
+      res.status(404).json({ error: 'Файл не найден или срок его хранения истёк.' });
+      return;
+    }
+    const tokenParam = typeof req.query.t === 'string' ? req.query.t.trim() : null;
+    const bearer = extractBearerToken(req);
+    const verified = bearer ? await verifyFirebaseIdToken(bearer) : null;
+    const visitorSid = getVisitorFileSid(req);
+
+    if (
+      !canAccessGeneratedFile(record, {
+        token: tokenParam,
+        verifiedUid: verified?.uid ?? null,
+        visitorSid,
+      })
+    ) {
+      res.status(403).json({ error: 'Нет доступа к этому файлу.' });
+      return;
+    }
+
+    const baseInfo = {
+      id: record.id,
+      filename: record.filename,
+      format: record.format,
+      title: record.title,
+      summary: record.summary,
+      version: record.version,
+      size: record.size,
+      pageCount: record.pageCount,
+      hasCharts: record.hasCharts,
+      hasImages: record.hasImages,
+    };
+
+    if (['txt', 'md', 'csv', 'json', 'xml', 'html'].includes(record.format)) {
+      const buf = loadGeneratedFileBuffer(record);
+      const rawText = buf ? buf.toString('utf8').replace(/^\uFEFF/, '') : '';
+      res.json({
+        ...baseInfo,
+        previewKind: record.format === 'html' ? 'html' : 'text',
+        textContent: rawText.slice(0, 60000),
+      });
+      return;
+    }
+
+    if (record.blueprint.kind === 'presentation') {
+      res.json({
+        ...baseInfo,
+        previewKind: 'slides',
+        slides: record.blueprint.slides.map((s) => ({
+          layout: s.layout,
+          title: s.title,
+          subtitle: s.subtitle,
+          badge: s.badge,
+          bullets: s.bullets,
+          leftTitle: s.leftTitle,
+          leftBullets: s.leftBullets,
+          rightTitle: s.rightTitle,
+          rightBullets: s.rightBullets,
+          stats: s.stats,
+          timeline: s.timeline,
+          table: s.table,
+          chart: s.chart,
+          quoteText: s.quoteText,
+          quoteAuthor: s.quoteAuthor,
+        })),
+      });
+      return;
+    }
+
+    if (record.blueprint.kind === 'spreadsheet') {
+      res.json({
+        ...baseInfo,
+        previewKind: 'table',
+        sheets: record.blueprint.sheets.map((sh) => ({
+          name: sh.name,
+          headers: sh.columns.map((c) => c.header),
+          rows: sh.rows.slice(0, 50).map((row) =>
+            row.map((cell) =>
+              cell && typeof cell === 'object' && 'formula' in cell
+                ? cell.cached !== undefined
+                  ? String(cell.cached)
+                  : `=${cell.formula}`
+                : cell === null || cell === undefined
+                  ? ''
+                  : String(cell),
+            ),
+          ),
+          summaryRow: sh.summaryRow
+            ? sh.summaryRow.cells.map((cell) =>
+                cell && typeof cell === 'object' && 'formula' in cell
+                  ? cell.cached !== undefined
+                    ? String(cell.cached)
+                    : `=${cell.formula}`
+                  : cell === null || cell === undefined
+                    ? ''
+                    : String(cell),
+              )
+            : undefined,
+          chartsCount: sh.charts?.length ?? 0,
+        })),
+      });
+      return;
+    }
+
+    if (record.blueprint.kind === 'document') {
+      res.json({
+        ...baseInfo,
+        previewKind: 'document',
+        sections: record.blueprint.sections.slice(0, 20).map((sec) => ({
+          heading: sec.heading,
+          paragraphs: sec.paragraphs,
+          bullets: sec.bullets,
+          numberedList: sec.numberedList,
+          checklist: sec.checklist,
+          callout: sec.callout,
+          table: sec.table,
+        })),
+      });
+      return;
+    }
+
+    res.json({ ...baseInfo, previewKind: 'none' });
+  });
+
   app.get('/api/auth/role', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const token = extractBearerToken(req);
@@ -2627,6 +2846,12 @@ async function startServer(): Promise<void> {
       }
     });
 
+    const visitorSidForFiles = ensureVisitorFileSid(req, res);
+    const bearerForFiles = extractBearerToken(req);
+    const verifiedUserForFiles = bearerForFiles
+      ? await verifyFirebaseIdToken(bearerForFiles).catch(() => null)
+      : null;
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('X-Accel-Buffering', 'no');
@@ -2769,6 +2994,55 @@ async function startServer(): Promise<void> {
 
       if (validatedFiles.length === 0 && !/[\p{L}\p{N}]/u.test(finalUserText)) {
         finalUserText = `Пользователь отправил символ(ы): "${finalUserText}". Кратко (1–2 предложения на русском) поприветствуй или уточни, чем помочь (либо кратко поясни символ).`;
+      }
+
+      if (!voiceMode) {
+        const previousGeneratedFiles = Array.isArray(rawBody.previousGeneratedFiles)
+          ? (rawBody.previousGeneratedFiles as PreviousFileRef[])
+          : undefined;
+        const conversationKey =
+          typeof rawBody.conversationId === 'string'
+            ? rawBody.conversationId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)
+            : null;
+        const fileIntent = detectFileIntent(finalUserText, previousGeneratedFiles, {
+          verifiedUid: verifiedUserForFiles?.uid ?? null,
+          visitorSid: visitorSidForFiles,
+        });
+
+        if (fileIntent) {
+          const uploadedTextSnippets = attachmentParts
+            .filter((p): p is { text: string } => 'text' in p && typeof p.text === 'string')
+            .map((p) => p.text.slice(0, 12000))
+            .join('\n\n');
+          const effectiveUserText = uploadedTextSnippets
+            ? `${finalUserText}\n\nМатериалы из прикреплённых файлов:\n${uploadedTextSnippets}`
+            : finalUserText;
+
+          const { files: createdFiles, replyText } = await generateOrEditFiles({
+            ai,
+            intent: fileIntent,
+            userText: effectiveUserText,
+            historyMessages: normalizedMessages,
+            requestedModel,
+            ownerUid: verifiedUserForFiles?.uid ?? null,
+            visitorSid: visitorSidForFiles,
+            conversationKey,
+            signal: abortController.signal,
+            onStatus: (stage, label, format) => {
+              writeEvent({ fileStatus: { stage, label, format } });
+            },
+          });
+
+          for (const fileMeta of createdFiles) {
+            writeEvent({ generatedFile: fileMeta });
+          }
+          writeEvent({ delta: replyText });
+          if (!res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+          return;
+        }
       }
 
       const historyContents = historySlice.map((m) => ({
@@ -5026,6 +5300,337 @@ AI: <сразу твой живой, быстрый голосовой отве�
       res.json({ ...emptyResult, skipped: true });
     } finally {
       clearTimeout(timer);
+    }
+  });
+
+  // ── AI Sandbox: Local pre-gzipped Three.js bundle + path-confined files ──
+  const threeBundlePath = path.resolve(__dirname, 'public', 'vendor', 'three-sandbox.bundle.js');
+  let cachedThreeBundleRaw: Buffer | null = null;
+  let cachedThreeBundleGz: Buffer | null = null;
+  try {
+    if (fs.existsSync(threeBundlePath)) {
+      cachedThreeBundleRaw = fs.readFileSync(threeBundlePath);
+      cachedThreeBundleGz = zlib.gzipSync(cachedThreeBundleRaw, { level: 9 });
+    }
+  } catch {
+    cachedThreeBundleRaw = null;
+    cachedThreeBundleGz = null;
+  }
+
+  app.get('/vendor/three-sandbox.bundle.js', (req: Request, res: Response) => {
+    if (!cachedThreeBundleRaw) {
+      if (fs.existsSync(threeBundlePath)) {
+        cachedThreeBundleRaw = fs.readFileSync(threeBundlePath);
+        cachedThreeBundleGz = zlib.gzipSync(cachedThreeBundleRaw, { level: 9 });
+      } else {
+        res.status(404).end();
+        return;
+      }
+    }
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Vary', 'Accept-Encoding');
+    if (acceptEncoding.includes('gzip') && cachedThreeBundleGz) {
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Length', String(cachedThreeBundleGz.length));
+      res.send(cachedThreeBundleGz);
+      return;
+    }
+    res.setHeader('Content-Length', String(cachedThreeBundleRaw.length));
+    res.send(cachedThreeBundleRaw);
+  });
+
+  const threeBuildRoot = path.resolve(__dirname, 'node_modules', 'three', 'build');
+  const threeAddonsRoot = path.resolve(__dirname, 'node_modules', 'three', 'examples', 'jsm');
+
+  const serveThreeVendorFile = (baseDir: string, relPath: string, res: Response): void => {
+    // Reject traversal, null bytes, backslashes, or non-.js files
+    if (!relPath || relPath.includes('\0') || relPath.includes('\\') || !relPath.endsWith('.js')) {
+      res.status(404).end();
+      return;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(relPath);
+    } catch {
+      res.status(400).end();
+      return;
+    }
+    if (decoded.includes('\0') || decoded.includes('\\') || decoded.includes('..')) {
+      res.status(403).end();
+      return;
+    }
+    const cleanRel = decoded.replace(/^\/+/, '');
+    const resolved = path.resolve(baseDir, cleanRel);
+    const normalizedBase = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
+    if (!resolved.startsWith(normalizedBase)) {
+      res.status(403).end();
+      return;
+    }
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(resolved);
+  };
+
+  app.get('/vendor/three/build/*', (req: Request, res: Response) => {
+    const rawRest = req.params[0] || '';
+    serveThreeVendorFile(threeBuildRoot, rawRest, res);
+  });
+
+  app.get('/vendor/three/addons/*', (req: Request, res: Response) => {
+    const rawRest = req.params[0] || '';
+    serveThreeVendorFile(threeAddonsRoot, rawRest, res);
+  });
+
+  const pickSandboxModels = (rawModel: unknown): { requestedModel: string; backupModel: string } => {
+    const preferred =
+      typeof rawModel === 'string' && ALLOWED_MODELS.has(rawModel.trim())
+        ? rawModel.trim()
+        : 'gemini-4-hydrogen';
+    const backup = preferred === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+    return { requestedModel: preferred, backupModel: backup };
+  };
+
+  app.post('/api/sandbox/generate', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!serverControlState.serviceEnabled) {
+      res.status(503).json({
+        error: 'Сервис Codex AI временно приостановлен администратором.',
+      });
+      return;
+    }
+    const apiKey = getConfiguredApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'Серверный API-ключ не настроен. Обратитесь к администратору.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      prompt?: unknown;
+      mode?: unknown;
+      currentSimulation?: unknown;
+      model?: unknown;
+    };
+
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
+    if (!prompt) {
+      res.status(400).json({ error: 'Опишите, какую симуляцию нужно создать или изменить.' });
+      return;
+    }
+
+    const mode = body.mode === 'edit' ? 'edit' : 'create';
+    const currentSimulation =
+      mode === 'edit' && body.currentSimulation && typeof body.currentSimulation === 'object'
+        ? (body.currentSimulation as SandboxSimulationPayload)
+        : null;
+
+    const { requestedModel, backupModel } = pickSandboxModels(body.model);
+    const ai = getGeminiClient(apiKey);
+    const abortController = new AbortController();
+    const timer = setTimeout(() => abortController.abort(), 90000);
+    serverControlState.activeRequests += 1;
+
+    try {
+      const result = await generateOrEditSimulation(ai, {
+        prompt,
+        mode,
+        currentSimulation,
+        requestedModel,
+        backupModel,
+        signal: abortController.signal,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
+      if (isRateLimitError(err)) {
+        markModelRateLimited(requestedModel, msg);
+        res.status(429).json({
+          error: 'Превышен лимит запросов к ИИ. Подождите несколько секунд и повторите попытку.',
+        });
+        return;
+      }
+      if (abortController.signal.aborted) {
+        res.status(504).json({
+          error: 'Время генерации симуляции истекло. Попробуйте упростить описание.',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'Не удалось сгенерировать симуляцию. Попробуйте переформулировать запрос.',
+      });
+    } finally {
+      clearTimeout(timer);
+      serverControlState.activeRequests = Math.max(0, serverControlState.activeRequests - 1);
+    }
+  });
+
+  app.post('/api/sandbox/ask', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!serverControlState.serviceEnabled) {
+      res.status(503).json({
+        error: 'Сервис Codex AI временно приостановлен администратором.',
+      });
+      return;
+    }
+    const apiKey = getConfiguredApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'Серверный API-ключ не настроен.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      question?: unknown;
+      simulation?: unknown;
+      currentParams?: unknown;
+      telemetry?: unknown;
+      history?: unknown;
+      model?: unknown;
+    };
+
+    const question = typeof body.question === 'string' ? body.question.trim().slice(0, 2000) : '';
+    if (!question) {
+      res.status(400).json({ error: 'Введите вопрос о симуляции.' });
+      return;
+    }
+    if (!body.simulation || typeof body.simulation !== 'object') {
+      res.status(400).json({ error: 'Не переданы данные активной симуляции.' });
+      return;
+    }
+
+    const history: SandboxAskHistoryItem[] = Array.isArray(body.history)
+      ? body.history
+          .filter(
+            (h): h is SandboxAskHistoryItem =>
+              Boolean(h) &&
+              typeof h === 'object' &&
+              ((h as { role?: unknown }).role === 'user' || (h as { role?: unknown }).role === 'assistant') &&
+              typeof (h as { content?: unknown }).content === 'string',
+          )
+          .slice(-8)
+      : [];
+
+    const { requestedModel, backupModel } = pickSandboxModels(body.model);
+    const ai = getGeminiClient(apiKey);
+    const abortController = new AbortController();
+    const timer = setTimeout(() => abortController.abort(), 45000);
+    serverControlState.activeRequests += 1;
+
+    try {
+      const result = await askAboutSimulation(ai, {
+        question,
+        simulation: body.simulation as SandboxSimulationPayload,
+        currentParams:
+          body.currentParams && typeof body.currentParams === 'object'
+            ? (body.currentParams as Record<string, number | boolean | string>)
+            : undefined,
+        telemetry:
+          body.telemetry && typeof body.telemetry === 'object'
+            ? (body.telemetry as {
+                fps?: number;
+                simTime?: number;
+                metrics?: Record<string, string | number>;
+                selectedObject?: {
+                  name: string;
+                  details?: string;
+                  metrics?: Record<string, string | number>;
+                } | null;
+              })
+            : null,
+        history,
+        requestedModel,
+        backupModel,
+        signal: abortController.signal,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
+      if (isRateLimitError(err)) {
+        markModelRateLimited(requestedModel, msg);
+        res.status(429).json({
+          error: 'Превышен лимит запросов к ИИ. Попробуйте через несколько секунд.',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'Не удалось получить объяснение по симуляции.',
+      });
+    } finally {
+      clearTimeout(timer);
+      serverControlState.activeRequests = Math.max(0, serverControlState.activeRequests - 1);
+    }
+  });
+
+  app.post('/api/sandbox/repair', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!serverControlState.serviceEnabled) {
+      res.status(503).json({
+        error: 'Сервис Codex AI временно приостановлен администратором.',
+      });
+      return;
+    }
+    const apiKey = getConfiguredApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'Серверный API-ключ не настроен.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      simulation?: unknown;
+      errorMessage?: unknown;
+      model?: unknown;
+    };
+
+    const errorMessage =
+      typeof body.errorMessage === 'string' ? body.errorMessage.trim().slice(0, 2000) : '';
+    if (!body.simulation || typeof body.simulation !== 'object' || !errorMessage) {
+      res.status(400).json({ error: 'Нужны данные симуляции и текст ошибки для исправления.' });
+      return;
+    }
+
+    const { requestedModel, backupModel } = pickSandboxModels(body.model);
+    const ai = getGeminiClient(apiKey);
+    const abortController = new AbortController();
+    const timer = setTimeout(() => abortController.abort(), 90000);
+    serverControlState.activeRequests += 1;
+
+    try {
+      const result = await repairSimulation(ai, {
+        simulation: body.simulation as SandboxSimulationPayload,
+        errorMessage,
+        requestedModel,
+        backupModel,
+        signal: abortController.signal,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
+      if (isRateLimitError(err)) {
+        markModelRateLimited(requestedModel, msg);
+        res.status(429).json({
+          error: 'Превышен лимит запросов к ИИ. Попробуйте чуть позже.',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'Не удалось автоматически исправить ошибку симуляции.',
+      });
+    } finally {
+      clearTimeout(timer);
+      serverControlState.activeRequests = Math.max(0, serverControlState.activeRequests - 1);
     }
   });
 

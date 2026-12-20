@@ -94,9 +94,37 @@ service cloud.firestore {
         && (sources.size() < 8 || isValidSourceItem(sources[7]));
     }
 
+    function isValidGeneratedFileItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'filename', 'format', 'mimeType', 'size', 'title', 'summary', 'version', 'downloadToken', 'pageCount', 'hasCharts', 'hasImages'])
+        && item.keys().hasOnly(['id', 'filename', 'format', 'mimeType', 'size', 'title', 'summary', 'version', 'downloadToken', 'pageCount', 'hasCharts', 'hasImages'])
+        && item.id is string && isValidId(item.id)
+        && item.filename is string && item.filename.size() >= 1 && item.filename.size() <= 180
+        && item.format is string && item.format in ['docx', 'pdf', 'pdf_presentation', 'txt', 'rtf', 'md', 'pptx', 'xlsx', 'csv', 'ods', 'html', 'json', 'xml']
+        && item.mimeType is string && item.mimeType.size() >= 1 && item.mimeType.size() <= 120
+        && item.size is int && item.size >= 0 && item.size <= 52428800
+        && item.title is string && item.title.size() >= 1 && item.title.size() <= 200
+        && item.summary is string && item.summary.size() <= 400
+        && item.version is int && item.version >= 1 && item.version <= 999
+        && item.downloadToken is string && item.downloadToken.size() <= 128
+        && item.pageCount is int && item.pageCount >= 0 && item.pageCount <= 1000
+        && item.hasCharts is bool
+        && item.hasImages is bool;
+    }
+
+    function isValidGeneratedFiles(files) {
+      return files is list
+        && files.size() <= 5
+        && (files.size() < 1 || isValidGeneratedFileItem(files[0]))
+        && (files.size() < 2 || isValidGeneratedFileItem(files[1]))
+        && (files.size() < 3 || isValidGeneratedFileItem(files[2]))
+        && (files.size() < 4 || isValidGeneratedFileItem(files[3]))
+        && (files.size() < 5 || isValidGeneratedFileItem(files[4]));
+    }
+
     function isValidMessage(data, userId, conversationId, messageId) {
       return data.keys().hasAll(['id', 'userId', 'conversationId', 'role', 'content', 'error', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'userId', 'conversationId', 'role', 'content', 'error', 'model', 'attachmentNames', 'sources', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'conversationId', 'role', 'content', 'error', 'model', 'attachmentNames', 'sources', 'generatedFiles', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == messageId && isValidId(data.id)
         && data.userId is string && data.userId == userId && data.userId == request.auth.uid
         && data.conversationId is string && data.conversationId == conversationId && isValidId(data.conversationId)
@@ -106,6 +134,7 @@ service cloud.firestore {
         && (!('model' in data) || (data.model is string && data.model.size() <= 80))
         && (!('attachmentNames' in data) || isValidAttachmentNames(data.attachmentNames))
         && (!('sources' in data) || isValidSources(data.sources))
+        && (!('generatedFiles' in data) || isValidGeneratedFiles(data.generatedFiles))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -181,6 +210,24 @@ service cloud.firestore {
         && isValidSliderScore(data.proactivity)
         && isValidSliderScore(data.expressiveness)
         && data.customInstruction is string && data.customInstruction.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSandbox(data, userId, sandboxId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'description', 'category', 'engine', 'code', 'paramsJson', 'tips', 'version', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'description', 'category', 'engine', 'code', 'paramsJson', 'actionLabel', 'tips', 'version', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == sandboxId
+        && data.userId is string && data.userId.size() <= 128 && data.userId == userId && data.userId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.description is string && data.description.size() <= 600
+        && data.category is string && data.category in ['space', 'physics', 'mechanics', 'city', 'lab', 'nature', 'custom']
+        && data.engine is string && data.engine in ['threejs', 'canvas2d']
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 120000
+        && data.paramsJson is string && data.paramsJson.size() >= 2 && data.paramsJson.size() <= 12000
+        && (!('actionLabel' in data) || (data.actionLabel is string && data.actionLabel.size() <= 80))
+        && data.tips is list && data.tips.size() <= 6
+        && data.version is int && data.version >= 1 && data.version <= 9999
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -299,7 +346,10 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'sources', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'generatedFiles', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'generatedFiles', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'generatedFiles', 'updatedAt'])
           );
 
         allow delete: if isVerifiedOwner(userId)
@@ -368,6 +418,42 @@ service cloud.firestore {
         );
 
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(memoryId);
+    }
+
+    match /users/{userId}/sandboxes/{sandboxId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(sandboxId);
+
+      allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(sandboxId)
+        && isValidSandbox(incoming(), userId, sandboxId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(sandboxId)
+        && isValidSandbox(incoming(), userId, sandboxId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'description',
+          'category',
+          'engine',
+          'code',
+          'paramsJson',
+          'actionLabel',
+          'tips',
+          'version',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(sandboxId);
     }
 
     match /accountPresence/{userId} {

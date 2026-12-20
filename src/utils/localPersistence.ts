@@ -927,4 +927,47 @@ export async function loadConsentStatePersistent(
   return merged;
 }
 
+const IDB_SANDBOXES_KEY = 'sandboxes_v1';
 
+export async function saveSandboxesToIndexedDb(
+  sandboxes: import('../types/sandbox').SandboxSimulation[],
+): Promise<void> {
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(sandboxes.slice(0, 30), IDB_SANDBOXES_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      cachedDbPromise = null;
+      resolve();
+    }
+  });
+}
+
+export async function loadSandboxesFromIndexedDb(): Promise<
+  import('../types/sandbox').SandboxSimulation[] | null
+> {
+  const db = await openDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(IDB_SANDBOXES_KEY);
+      req.onsuccess = () => {
+        resolve(
+          Array.isArray(req.result)
+            ? (req.result as import('../types/sandbox').SandboxSimulation[])
+            : null,
+        );
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      cachedDbPromise = null;
+      resolve(null);
+    }
+  });
+}

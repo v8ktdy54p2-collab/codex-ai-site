@@ -6,12 +6,14 @@ import {
   ChevronDown,
   Cloud,
   ExternalLink,
+  FlaskConical,
   LogIn,
   Menu,
   PanelLeftOpen,
   SquarePen,
   X,
 } from 'lucide-react';
+import { AiSandboxView } from './components/AiSandboxView';
 import { ChatComposer } from './components/ChatComposer';
 import { ChatThread } from './components/ChatThread';
 import { ConsentModal, type ConsentStep } from './components/ConsentModal';
@@ -43,18 +45,21 @@ import {
   deleteConversationInCloud,
   deleteMemoryInCloud,
   deleteMessagesInCloud,
+  deleteSandboxInCloud,
   fetchConversationMessagesInCloud,
   onAuthStateChanged,
   refreshAndBackupAuthSession,
   renameConversationInCloud,
   sanitizeFirestoreId,
   saveAssistantMessageInCloud,
+  saveSandboxInCloud,
   saveUserSettingsInCloud,
   signInWithGoogleOnce,
   signOut,
   subscribeConversationMessages,
   subscribeUserConversations,
   subscribeUserMemories,
+  subscribeUserSandboxes,
   subscribeUserSettings,
   syncLocalConversationsToCloud,
   syncLocalMemoriesToCloud,
@@ -85,15 +90,20 @@ import {
   loadConsentStatePersistent,
   loadConversationsFromIndexedDb,
   loadMemoriesFromIndexedDb,
+  loadSandboxesFromIndexedDb,
   restoreFirebaseAuthSessionFromIndexedDb,
   saveActiveIdToIndexedDb,
   saveConsentStatePersistent,
   saveConversationsToIndexedDb,
   saveMemoriesToIndexedDb,
+  saveSandboxesToIndexedDb,
 } from './utils/localPersistence';
+import type { SandboxSimulation } from './types/sandbox';
 import type {
   ChatSettings,
   Conversation,
+  FileGenerationStatus,
+  GeneratedFileMetadata,
   MemoryCategory,
   MemoryItem,
   Message,
@@ -172,7 +182,11 @@ function sanitizeConversationsList(parsed: unknown): Conversation[] {
             typeof m.createdAt === 'number' && Number.isFinite(m.createdAt)
               ? m.createdAt
               : safeUpdatedAt;
-          if (m.role === 'assistant' && !m.error && !safeContent.trim()) {
+          const safeGeneratedFiles =
+            Array.isArray(m.generatedFiles) && m.generatedFiles.length > 0
+              ? m.generatedFiles
+              : undefined;
+          if (m.role === 'assistant' && !m.error && !safeContent.trim() && !safeGeneratedFiles) {
             return {
               ...m,
               id: sanitizeFirestoreId(typeof m.id === 'string' && m.id ? m.id : createId()),
@@ -188,6 +202,7 @@ function sanitizeConversationsList(parsed: unknown): Conversation[] {
             createdAt: safeMsgTime,
             attachments: Array.isArray(m.attachments) ? m.attachments : undefined,
             sources: Array.isArray(m.sources) && m.sources.length > 0 ? m.sources : undefined,
+            generatedFiles: safeGeneratedFiles,
           };
         });
 
@@ -355,6 +370,10 @@ export default function App() {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [voiceModeOpen, setVoiceModeOpen] = useState(false);
+  const [activeSection, setActiveSection] = useState<'chat' | 'sandbox'>('chat');
+  const [sandboxes, setSandboxes] = useState<SandboxSimulation[]>([]);
+  const [activeSandboxId, setActiveSandboxId] = useState<string | null>(null);
+  const locallyDeletedSandboxIdsRef = useRef<Set<string>>(new Set());
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
 
   const initialSyncConsent = useMemo(() => loadConsentFromSyncStorage(), []);
@@ -1045,6 +1064,31 @@ export default function App() {
       () => {},
     );
 
+    const unsubSandboxes = subscribeUserSandboxes(
+      uid,
+      (cloudSandboxes) => {
+        setSandboxes((prev) => {
+          const filteredCloud = cloudSandboxes.filter(
+            (s) => !locallyDeletedSandboxIdsRef.current.has(s.id),
+          );
+          const cloudIds = new Set(filteredCloud.map((s) => s.id));
+          const merged = [...filteredCloud];
+          for (const local of prev) {
+            if (
+              !cloudIds.has(local.id) &&
+              !locallyDeletedSandboxIdsRef.current.has(local.id) &&
+              Date.now() - local.updatedAt < 120000
+            ) {
+              merged.push(local);
+            }
+          }
+          merged.sort((a, b) => b.updatedAt - a.updatedAt);
+          return merged;
+        });
+      },
+      () => {},
+    );
+
     const unsubSettings = subscribeUserSettings(
       uid,
       (cloudData) => {
@@ -1090,6 +1134,7 @@ export default function App() {
     return () => {
       unsubConvs();
       unsubMemories();
+      unsubSandboxes();
       unsubSettings();
     };
   }, [user, hydrateUnloadedCloudConversations, applyMergedConsent, pushConsentToCloudIfNeeded]);
@@ -1117,6 +1162,10 @@ export default function App() {
                   ...cm,
                   attachments: local?.attachments ?? cm.attachments,
                   sources: cm.sources && cm.sources.length > 0 ? cm.sources : local?.sources,
+                  generatedFiles:
+                    cm.generatedFiles && cm.generatedFiles.length > 0
+                      ? cm.generatedFiles
+                      : local?.generatedFiles,
                 };
               });
             const now = Date.now();
@@ -1156,7 +1205,13 @@ export default function App() {
     const persistable = list.map((conv) => ({
       ...conv,
       messages: conv.messages.filter(
-        (m) => !(m.role === 'assistant' && !m.error && !(m.content || '').trim()),
+        (m) =>
+          !(
+            m.role === 'assistant' &&
+            !m.error &&
+            !(m.content || '').trim() &&
+            !(m.generatedFiles && m.generatedFiles.length > 0)
+          ),
       ),
     }));
     try {
@@ -1511,6 +1566,7 @@ export default function App() {
       let latestModelLabel = modelLabel;
       let latestContent = '';
       let latestError = false;
+      let latestGeneratedFiles: GeneratedFileMetadata[] = [];
       let rafId: number | null = null;
       let pendingPatch: Partial<Message> | null = null;
 
@@ -1534,6 +1590,7 @@ export default function App() {
         if (patch.model !== undefined) latestModelLabel = patch.model;
         if (patch.content !== undefined) latestContent = patch.content;
         if (patch.error !== undefined) latestError = patch.error;
+        if (patch.generatedFiles !== undefined) latestGeneratedFiles = patch.generatedFiles;
 
         if (immediate || typeof requestAnimationFrame === 'undefined') {
           if (rafId !== null) {
@@ -1569,7 +1626,20 @@ export default function App() {
         const pastChatsContext = isMemoryOn
           ? buildPastChatsContext(conversationsRef.current, conversationId, lastUserTurnText)
           : '';
+        const currentConv = conversationsRef.current.find((c) => c.id === conversationId);
+        const previousGeneratedFiles = (currentConv?.messages ?? [])
+          .flatMap((m) => (Array.isArray(m.generatedFiles) ? m.generatedFiles : []))
+          .slice(-10)
+          .map((f) => ({
+            id: f.id,
+            filename: f.filename,
+            format: f.format,
+            title: f.title,
+            downloadToken: f.downloadToken,
+          }));
+
         const payload = {
+          conversationId,
           model: modelId,
           messages: historyForApi,
           systemPrompt: settings.systemPrompt,
@@ -1582,9 +1652,17 @@ export default function App() {
               }))
             : [],
           pastChatsContext,
+          previousGeneratedFiles,
         };
 
+        const authToken = auth.currentUser
+          ? await auth.currentUser.getIdToken(false).catch(() => null)
+          : null;
+
         const executeFetch = async (): Promise<Response> => {
+          const authHeader: Record<string, string> = authToken
+            ? { Authorization: `Bearer ${authToken}` }
+            : {};
           if (filesToUpload.length > 0) {
             const formData = new FormData();
             formData.append('payload', JSON.stringify(payload));
@@ -1593,13 +1671,14 @@ export default function App() {
             }
             return fetch('/api/chat', {
               method: 'POST',
+              headers: authHeader,
               signal: controller.signal,
               body: formData,
             });
           }
           return fetch('/api/chat', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...authHeader },
             signal: controller.signal,
             body: JSON.stringify(payload),
           });
@@ -1653,6 +1732,8 @@ export default function App() {
                 delta?: string;
                 error?: string;
                 modelUsed?: string;
+                fileStatus?: FileGenerationStatus;
+                generatedFile?: GeneratedFileMetadata;
               };
               if (parsed.modelUsed) {
                 const usedLabel =
@@ -1660,12 +1741,28 @@ export default function App() {
                   parsed.modelUsed;
                 updateAssistantMessage({ model: usedLabel });
               }
+              if (parsed.fileStatus) {
+                updateAssistantMessage({ fileStatus: parsed.fileStatus }, true);
+              }
+              if (parsed.generatedFile && parsed.generatedFile.id) {
+                const exists = latestGeneratedFiles.some(
+                  (f) => f.id === parsed.generatedFile!.id,
+                );
+                if (!exists) {
+                  latestGeneratedFiles = [...latestGeneratedFiles, parsed.generatedFile];
+                }
+                updateAssistantMessage(
+                  { generatedFiles: [...latestGeneratedFiles], fileStatus: undefined },
+                  true,
+                );
+              }
               if (parsed.error) {
                 receivedError = true;
                 updateAssistantMessage(
                   {
                     content: parsed.error,
                     error: true,
+                    fileStatus: undefined,
                   },
                   true,
                 );
@@ -1716,15 +1813,19 @@ export default function App() {
             }
           }
 
-          if (accumulated.length > 0 && !receivedError) {
-            updateAssistantMessage({ content: accumulated, error: false }, true);
+          if ((accumulated.length > 0 || latestGeneratedFiles.length > 0) && !receivedError) {
+            updateAssistantMessage(
+              { content: accumulated, error: false, fileStatus: undefined },
+              true,
+            );
           }
 
-          if (!accumulated.trim() && !receivedError) {
+          if (!accumulated.trim() && latestGeneratedFiles.length === 0 && !receivedError) {
             updateAssistantMessage(
               {
                 content: 'Не удалось получить текст ответа. Нажмите «Повторить».',
                 error: true,
+                fileStatus: undefined,
               },
               true,
             );
@@ -1769,11 +1870,15 @@ export default function App() {
           );
           return;
         }
-        if (accumulated.trim().length > 0) {
+        if (accumulated.trim().length > 0 || latestGeneratedFiles.length > 0) {
           updateAssistantMessage(
             {
-              content: `${accumulated}\n\n*Соединение прервалось до окончания ответа. Нажмите «Заново», чтобы повторить.*`,
+              content:
+                latestGeneratedFiles.length > 0
+                  ? accumulated
+                  : `${accumulated}\n\n*Соединение прервалось до окончания ответа. Нажмите «Заново», чтобы повторить.*`,
               error: false,
+              fileStatus: undefined,
             },
             true,
           );
@@ -1782,6 +1887,7 @@ export default function App() {
             {
               content: 'Соединение с сервером Codex AI прервалось. Нажмите «Повторить».',
               error: true,
+              fileStatus: undefined,
             },
             true,
           );
@@ -1803,7 +1909,11 @@ export default function App() {
           }
         }
         const cloudUser = user ?? auth.currentUser;
-        if (cloudUser && !skippedCloudSave && latestContent.trim()) {
+        if (
+          cloudUser &&
+          !skippedCloudSave &&
+          (latestContent.trim() || latestGeneratedFiles.length > 0)
+        ) {
           const convMeta = conversationsRef.current.find((c) => c.id === conversationId);
           pendingCloudMsgIdsRef.current.add(assistantMessageId);
           void (async () => {
@@ -1822,6 +1932,8 @@ export default function App() {
                   createdAt: Date.now(),
                   error: latestError,
                   model: latestModelLabel,
+                  generatedFiles:
+                    latestGeneratedFiles.length > 0 ? latestGeneratedFiles : undefined,
                 },
                 convMeta ? { title: convMeta.title, model: convMeta.model } : undefined,
               );
@@ -3239,6 +3351,59 @@ export default function App() {
     }
   }, [user]);
 
+  const handleRequestEditFile = useCallback((file: GeneratedFileMetadata) => {
+    setActiveSection('chat');
+    setComposerValue(`Измени файл «${file.filename}»: `);
+    setComposerFocusSignal((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void loadSandboxesFromIndexedDb().then((saved) => {
+      if (!active || !saved || saved.length === 0) return;
+      setSandboxes((prev) => {
+        if (prev.length > 0) return prev;
+        return saved;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveSandbox = useCallback(
+    (sim: SandboxSimulation) => {
+      setSandboxes((prev) => {
+        const filtered = prev.filter((s) => s.id !== sim.id);
+        const next = [sim, ...filtered].slice(0, 30);
+        void saveSandboxesToIndexedDb(next);
+        return next;
+      });
+      if (user) {
+        void saveSandboxInCloud(user.uid, sim).catch(() => {});
+      }
+    },
+    [user],
+  );
+
+  const handleDeleteSandbox = useCallback(
+    (sandboxId: string) => {
+      locallyDeletedSandboxIdsRef.current.add(sandboxId);
+      setSandboxes((prev) => {
+        const next = prev.filter((s) => s.id !== sandboxId);
+        void saveSandboxesToIndexedDb(next);
+        return next;
+      });
+      if (activeSandboxId === sandboxId) {
+        setActiveSandboxId(null);
+      }
+      if (user) {
+        void deleteSandboxInCloud(user.uid, sandboxId).catch(() => {});
+      }
+    },
+    [activeSandboxId, user],
+  );
+
   return (
     <MotionConfig reducedMotion="user">
       <div
@@ -3273,12 +3438,18 @@ export default function App() {
           userExplicitlyStartedNewChatRef.current = false;
           activeIdRef.current = id;
           setActiveId(id);
+          setActiveSection('chat');
         }}
-        onNewChat={handleNewChat}
+        onNewChat={() => {
+          setActiveSection('chat');
+          handleNewChat();
+        }}
         onRenameConversation={handleRenameConversation}
         onDeleteConversation={handleDeleteConversation}
         onExportActive={handleExportActive}
         onOpenSettings={() => setSettingsOpen(true)}
+        activeSection={activeSection}
+        onOpenSandbox={() => setActiveSection('sandbox')}
       />
 
       <main
@@ -3288,6 +3459,22 @@ export default function App() {
             : 'flex min-w-0 flex-1 flex-col bg-[var(--cx-bg)]'
         }
       >
+        {activeSection === 'sandbox' ? (
+          <AiSandboxView
+            simulations={sandboxes}
+            activeSimulationId={activeSandboxId}
+            onSelectSimulation={setActiveSandboxId}
+            onSaveSimulation={handleSaveSandbox}
+            onDeleteSimulation={handleDeleteSandbox}
+            onBackToChat={() => setActiveSection('chat')}
+            onOpenSidebarMobile={() => setSidebarMobileOpen(true)}
+            activeModelId={currentModelId}
+            activeModelName={currentModelOption.name}
+            geminiConfigured={geminiConfigured}
+            ensureUserConsent={() => ensureUserConsent()}
+          />
+        ) : (
+          <>
         <header
           className={
             isStandaloneFullScreen
@@ -3431,6 +3618,16 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setActiveSection('sandbox')}
+              className="hidden md:inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-card)] px-2.5 text-xs font-medium text-[var(--cx-text)] transition-colors hover:border-[var(--cx-accent-border)] hover:bg-[var(--cx-hover)] whitespace-nowrap"
+              title="Открыть AI Sandbox — интерактивные 3D-симуляции"
+            >
+              <FlaskConical className="h-3.5 w-3.5 text-[var(--cx-accent-text)]" />
+              <span>AI Sandbox</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleNewChat}
               className="inline-flex h-9 w-9 sm:w-auto sm:px-3 items-center justify-center gap-1.5 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-card)] text-[var(--cx-text)] transition-colors hover:border-[var(--cx-accent-border)] hover:bg-[var(--cx-hover)] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] whitespace-nowrap"
               aria-label="Начать новый чат"
@@ -3485,6 +3682,7 @@ export default function App() {
           onRegenerate={() => void handleRegenerate()}
           onEditMessage={(id, content) => void handleEditMessage(id, content)}
           onOpenSettings={() => setSettingsOpen(true)}
+          onRequestEditFile={handleRequestEditFile}
         />
 
         <ChatComposer
@@ -3508,6 +3706,8 @@ export default function App() {
           onOpenConsentInfo={handleOpenConsentInfo}
           focusSignal={composerFocusSignal}
         />
+          </>
+        )}
       </main>
 
       <SettingsModal

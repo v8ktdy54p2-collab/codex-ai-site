@@ -20,9 +20,14 @@ import {
   stopAllTtsPlayback,
   subscribeTtsPlayback,
 } from '../utils/voiceAudio';
-import type { Message, VoiceName } from '../types/chat';
+import type { GeneratedFileMetadata, Message, VoiceName } from '../types/chat';
 import { CodexLogo } from './CodexLogo';
 import { ErrorBoundary } from './ErrorBoundary';
+import {
+  FileGenerationStatusBar,
+  FilePreviewModal,
+  GeneratedFileCard,
+} from './GeneratedFileCard';
 import { MarkdownMessage } from './MarkdownMessage';
 
 interface ChatThreadProps {
@@ -38,6 +43,7 @@ interface ChatThreadProps {
   onRegenerate: () => void;
   onEditMessage: (messageId: string, newContent: string) => void;
   onOpenSettings: () => void;
+  onRequestEditFile?: (file: GeneratedFileMetadata) => void;
 }
 
 export function ChatThread({
@@ -53,6 +59,7 @@ export function ChatThread({
   onRegenerate,
   onEditMessage,
   onOpenSettings,
+  onRequestEditFile,
 }: ChatThreadProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -75,6 +82,7 @@ export function ChatThread({
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [ttsErrorMsgId, setTtsErrorMsgId] = useState<string | null>(null);
   const [ttsErrorText, setTtsErrorText] = useState<string | null>(null);
+  const [previewFile, setPreviewFile] = useState<GeneratedFileMetadata | null>(null);
 
   useEffect(() => {
     return () => {
@@ -241,7 +249,7 @@ export function ChatThread({
                 isStandalone ? 'max-w-xl px-1' : 'max-w-md'
               }`}
             >
-              Ассистент CodexAi ({activeModelName}). Задавайте вопросы на русском, прикрепляйте фото, видео, PDF, TXT и DOCX для быстрого разбора.
+              Ассистент CodexAi ({activeModelName}). Создаю настоящие файлы (PPTX, XLSX, DOCX, PDF, ODS, CSV, HTML, JSON, XML), разбираю документы, фото и видео.
             </p>
 
             {geminiConfigured === false && (
@@ -522,7 +530,10 @@ export function ChatThread({
                     )}
                   </div>
 
-                  {msg.error || (!currentlyStreaming && !(msg.content || '').trim()) ? (
+                  {msg.error ||
+                  (!currentlyStreaming &&
+                    !(msg.content || '').trim() &&
+                    !(msg.generatedFiles && msg.generatedFiles.length > 0)) ? (
                     <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-[var(--cx-text)] space-y-2.5">
                       <div className="flex items-start gap-2.5">
                         <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
@@ -554,18 +565,37 @@ export function ChatThread({
                     </div>
                   ) : (
                     <>
-                      <ErrorBoundary
-                        fallback={() => (
-                          <div className="codex-chat-text whitespace-pre-wrap text-[var(--cx-text)] break-words">
-                            {msg.content}
-                          </div>
-                        )}
-                      >
-                        <MarkdownMessage
-                          content={msg.content}
-                          isStreaming={currentlyStreaming}
-                        />
-                      </ErrorBoundary>
+                      {currentlyStreaming && msg.fileStatus && msg.fileStatus.stage !== 'done' && (
+                        <FileGenerationStatusBar status={msg.fileStatus} />
+                      )}
+
+                      {((msg.content || '').length > 0 || (currentlyStreaming && !msg.fileStatus)) && (
+                        <ErrorBoundary
+                          fallback={() => (
+                            <div className="codex-chat-text whitespace-pre-wrap text-[var(--cx-text)] break-words">
+                              {msg.content}
+                            </div>
+                          )}
+                        >
+                          <MarkdownMessage
+                            content={msg.content}
+                            isStreaming={currentlyStreaming && !msg.fileStatus}
+                          />
+                        </ErrorBoundary>
+                      )}
+
+                      {msg.generatedFiles && msg.generatedFiles.length > 0 && (
+                        <div className="space-y-2">
+                          {msg.generatedFiles.map((file) => (
+                            <GeneratedFileCard
+                              key={file.id}
+                              file={file}
+                              onPreview={setPreviewFile}
+                              onRequestEdit={onRequestEditFile}
+                            />
+                          ))}
+                        </div>
+                      )}
 
                       {!currentlyStreaming && (msg.content || '').length > 0 && (
                         <>
@@ -665,6 +695,7 @@ export function ChatThread({
           </motion.button>
         )}
       </AnimatePresence>
+      <FilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
     </div>
   );
 }

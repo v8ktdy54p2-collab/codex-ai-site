@@ -21,6 +21,44 @@ export interface PendingAttachment {
   previewUrl?: string;
 }
 
+export type GeneratedFileFormat =
+  | 'docx'
+  | 'pdf'
+  | 'pdf_presentation'
+  | 'txt'
+  | 'rtf'
+  | 'md'
+  | 'pptx'
+  | 'xlsx'
+  | 'csv'
+  | 'ods'
+  | 'html'
+  | 'json'
+  | 'xml';
+
+export interface GeneratedFileMetadata {
+  id: string;
+  filename: string;
+  format: GeneratedFileFormat;
+  mimeType: string;
+  size: number;
+  title: string;
+  summary: string;
+  version: number;
+  downloadToken: string;
+  pageCount: number;
+  hasCharts: boolean;
+  hasImages: boolean;
+  createdAt?: number;
+  parentFileId?: string;
+}
+
+export interface FileGenerationStatus {
+  stage: 'planning' | 'building' | 'done';
+  label: string;
+  format: GeneratedFileFormat;
+}
+
 export interface MessageSource {
   title: string;
   url: string;
@@ -36,6 +74,8 @@ export interface Message {
   model?: string;
   attachments?: MessageAttachment[];
   sources?: MessageSource[];
+  generatedFiles?: GeneratedFileMetadata[];
+  fileStatus?: FileGenerationStatus;
 }
 
 export interface Conversation {

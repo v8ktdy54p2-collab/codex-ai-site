@@ -4,6 +4,7 @@ import {
   Check,
   Cloud,
   Download,
+  FlaskConical,
   LogIn,
   LogOut,
   MessageSquare,
@@ -39,6 +40,8 @@ interface SidebarProps {
   onDeleteConversation: (id: string) => void;
   onExportActive: () => void;
   onOpenSettings: () => void;
+  activeSection?: 'chat' | 'sandbox';
+  onOpenSandbox?: () => void;
 }
 
 interface DateGroup {
@@ -98,6 +101,8 @@ export function Sidebar({
   onDeleteConversation,
   onExportActive,
   onOpenSettings,
+  activeSection = 'chat',
+  onOpenSandbox,
 }: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -190,6 +195,27 @@ export function Sidebar({
           </span>
           <span className="hidden sm:inline font-mono text-[11px] text-[var(--cx-text-muted)]">⌘K</span>
         </button>
+
+        {onOpenSandbox && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenSandbox();
+              onCloseMobile();
+            }}
+            className={`flex min-h-[42px] w-full items-center justify-between rounded-xl border px-3.5 text-sm font-medium transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] whitespace-nowrap ${
+              activeSection === 'sandbox'
+                ? 'border-[var(--cx-accent-border)] bg-[var(--cx-active)] text-[var(--cx-text)]'
+                : 'border-[var(--cx-border)] bg-[var(--cx-surface)] text-[var(--cx-text-body)] hover:border-[var(--cx-accent-border)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)]'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <FlaskConical className="h-4 w-4 text-[var(--cx-accent-text)] shrink-0" />
+              <span>AI Sandbox</span>
+            </span>
+            <span className="text-[11px] font-mono text-[var(--cx-text-dim)]">3D</span>
+          </button>
+        )}
 
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--cx-text-dim)]" />
