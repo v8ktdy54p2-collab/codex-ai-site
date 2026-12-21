@@ -35,6 +35,11 @@
   --cx-accent-glow: rgba(6, 182, 212, 0.24);
   --cx-on-accent: #ffffff;
   --cx-chat-size: 15px;
+  --cx-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --cx-ease-smooth: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --cx-duration-fast: 160ms;
+  --cx-duration-base: 240ms;
+  --cx-duration-slow: 320ms;
 }
 
 html,
@@ -49,8 +54,8 @@ body,
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   transition:
-    background-color 240ms cubic-bezier(0.16, 1, 0.3, 1),
-    color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+    background-color 260ms var(--cx-ease-out),
+    color 220ms var(--cx-ease-out);
 }
 
 button,
@@ -65,6 +70,17 @@ textarea {
 .cx-smooth-scroll {
   scroll-behavior: smooth;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+.cx-scroll-area {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+.cx-gpu {
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
 html.codex-standalone,
@@ -91,11 +107,11 @@ html.codex-standalone #root {
 ::-webkit-scrollbar-thumb {
   background: rgba(148, 163, 184, 0.22);
   border-radius: 9999px;
-  transition: background-color 180ms ease;
+  transition: background-color 200ms var(--cx-ease-smooth);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.38);
+  background: rgba(148, 163, 184, 0.4);
 }
 
 /* Safe area padding helpers for iPhone notch and home indicator */
@@ -140,11 +156,11 @@ html.codex-standalone #root {
 @keyframes codex-cursor-blink {
   0%, 100% {
     opacity: 1;
-    transform: scaleY(1);
+    transform: scaleY(1) translateZ(0);
   }
   50% {
     opacity: 0.2;
-    transform: scaleY(0.88);
+    transform: scaleY(0.88) translateZ(0);
   }
 }
 
@@ -163,11 +179,11 @@ html.codex-standalone #root {
 
 @keyframes codex-dot-wave {
   0%, 80%, 100% {
-    transform: translateY(0) scale(0.85);
+    transform: translate3d(0, 0, 0) scale(0.85);
     opacity: 0.45;
   }
   40% {
-    transform: translateY(-4px) scale(1.1);
+    transform: translate3d(0, -4px, 0) scale(1.1);
     opacity: 1;
   }
 }
@@ -199,6 +215,16 @@ html.codex-standalone #root {
 @media (prefers-reduced-motion: reduce) {
   .cx-smooth-scroll {
     scroll-behavior: auto;
+  }
+  html,
+  body,
+  #root,
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
   }
   .codex-streaming-cursor::after,
   .codex-loading-dot,

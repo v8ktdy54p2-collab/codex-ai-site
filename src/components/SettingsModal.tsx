@@ -898,8 +898,8 @@ export function SettingsModal({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center overflow-hidden bg-black/65 backdrop-blur-sm pt-[max(0.75rem,env(safe-area-inset-top))] px-0 pb-0 sm:p-4"
+          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center overflow-hidden bg-black/70 pt-[max(0.75rem,env(safe-area-inset-top))] px-0 pb-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="settings-modal-title"
@@ -912,8 +912,8 @@ export function SettingsModal({
             initial={{ opacity: 0, y: 20, scale: 0.975 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 16, scale: 0.975 }}
-            transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-            className="flex w-full max-w-xl max-h-full sm:max-h-[90dvh] flex-col overflow-hidden rounded-t-3xl sm:rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-surface)] text-[var(--cx-text)] shadow-2xl pb-safe"
+            transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
+            className="flex w-full max-w-xl max-h-full sm:max-h-[90dvh] flex-col overflow-hidden rounded-t-3xl sm:rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-surface)] text-[var(--cx-text)] shadow-2xl pb-safe will-change-transform"
           >
             {/* Шапка */}
             <div className="flex shrink-0 items-center justify-between border-b border-[var(--cx-border)] px-4 py-3 sm:px-5 sm:py-4">
@@ -926,7 +926,7 @@ export function SettingsModal({
               <button
                 type="button"
                 onClick={handleCancel}
-                className="inline-flex min-h-[40px] min-w-[40px] sm:min-h-[44px] sm:min-w-[44px] items-center justify-center rounded-xl text-[var(--cx-text-muted)] transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)] active:scale-95"
+                className="inline-flex min-h-[40px] min-w-[40px] sm:min-h-[44px] sm:min-w-[44px] items-center justify-center rounded-xl text-[var(--cx-text-muted)] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)] active:scale-95"
                 aria-label="Закрыть настройки"
               >
                 <X className="h-5 w-5" />
@@ -1003,7 +1003,7 @@ export function SettingsModal({
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -4 }}
-                  transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                   className="space-y-5 sm:space-y-6"
                 >
                   {activeTab === 'general' ? (
@@ -2357,14 +2357,14 @@ export function SettingsModal({
               <button
                 type="button"
                 onClick={handleCancel}
-                className="min-h-[44px] rounded-xl border border-[var(--cx-border-strong)] px-4 text-sm font-medium text-[var(--cx-text-body)] transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:bg-[var(--cx-hover)] active:scale-[0.98] whitespace-nowrap shrink-0"
+                className="min-h-[44px] rounded-xl border border-[var(--cx-border-strong)] px-4 text-sm font-medium text-[var(--cx-text-body)] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[var(--cx-hover)] active:scale-[0.98] whitespace-nowrap shrink-0"
               >
                 Отмена
               </button>
               <button
                 type="button"
                 onClick={handleSave}
-                className="min-h-[44px] rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-5 text-sm font-medium text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_14px_var(--cx-accent-glow)] transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:brightness-110 active:scale-[0.98] whitespace-nowrap shrink-0"
+                className="min-h-[44px] rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-5 text-sm font-medium text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_14px_var(--cx-accent-glow)] transition-[filter,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:brightness-110 active:scale-[0.98] whitespace-nowrap shrink-0"
               >
                 Сохранить
               </button>

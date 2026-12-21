@@ -550,7 +550,7 @@ export function VoiceModeOverlay({
         if (ctx.state !== 'running') {
           await Promise.race([
             ctx.resume(),
-            new Promise<void>((resolve) => window.setTimeout(resolve, 400)),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 250)),
           ]);
         }
         if (
@@ -586,8 +586,8 @@ export function VoiceModeOverlay({
             clearBargeInMonitor();
             return;
           }
-          // Небольшая задержка 450мс после старта звука, чтобы эхоподавление адаптировалось
-          if (Date.now() - startedAt < 450) {
+          // Короткая задержка 320мс после старта звука, чтобы эхоподавление адаптировалось
+          if (Date.now() - startedAt < 320) {
             return;
           }
 
@@ -607,7 +607,7 @@ export function VoiceModeOverlay({
           } else {
             consecutiveLoud = Math.max(0, consecutiveLoud - 1);
           }
-        }, 55);
+        }, 45);
       } catch {
         clearBargeInMonitor();
       }
@@ -639,6 +639,20 @@ export function VoiceModeOverlay({
 
       const abortController = new AbortController();
       activeTurnAbortRef.current = abortController;
+      let turnTimedOut = false;
+      let turnTimeoutId: number | null = window.setTimeout(() => {
+        turnTimeoutId = null;
+        if (!abortController.signal.aborted) {
+          turnTimedOut = true;
+          abortController.abort(new DOMException('Voice turn timed out', 'TimeoutError'));
+        }
+      }, 24000);
+      const clearTurnTimeout = () => {
+        if (turnTimeoutId !== null) {
+          window.clearTimeout(turnTimeoutId);
+          turnTimeoutId = null;
+        }
+      };
 
       setPhaseSync('thinking');
       setStatusDetail(onExecuteVoiceAudioTurn ? 'Слушаю смысл и готовлю ответ...' : 'Распознаю вашу фразу...');
@@ -883,13 +897,14 @@ export function VoiceModeOverlay({
             },
           });
 
-          // Если основной аудио-формат отклонился или вернул ложную тишину (например, пустой контейнер) и есть резервный WAV/Blob — пробуем его сразу
+          // Если основной аудио-формат отклонился (не из-за тишины или лимита) и есть резервный WAV/Blob — пробуем его один раз
           if (
-            ((audioTurnResult.error &&
-              !audioTurnResult.userText &&
-              !/лимит|слишком много|ключ|остановлено разработчиком|429/i.test(audioTurnResult.error)) ||
-              (audioTurnResult.noSpeech && activeBlob !== usableBackup)) &&
+            audioTurnResult.error &&
+            !audioTurnResult.noSpeech &&
+            !audioTurnResult.userText &&
+            !/лимит|слишком много|ключ|остановлено разработчиком|429/i.test(audioTurnResult.error) &&
             usableBackup &&
+            activeBlob !== usableBackup &&
             !abortController.signal.aborted &&
             mountedRef.current &&
             isOpenRef.current &&
@@ -1009,6 +1024,7 @@ export function VoiceModeOverlay({
               enqueueChunksFromText(audioTurnResult.assistantText, true);
             }
             streamFinished = true;
+            clearTurnTimeout();
             wakeWorker();
 
             await workerPromise;
@@ -1035,11 +1051,11 @@ export function VoiceModeOverlay({
               setStatusDetail('Готов слушать следующую фразу...');
               const resumeDelay = voiceOutputEnabled
                 ? capabilities.isIos
-                  ? 280
+                  ? 180
                   : capabilities.isMobile
-                    ? 160
-                    : 60
-                : 700;
+                    ? 100
+                    : 30
+                : 350;
               resumeTimerRef.current = window.setTimeout(() => {
                 if (
                   mountedRef.current &&
@@ -1105,7 +1121,7 @@ export function VoiceModeOverlay({
             ) {
               void startListeningRef.current();
             }
-          }, 160);
+          }, 90);
           return;
         }
 
@@ -1353,11 +1369,11 @@ export function VoiceModeOverlay({
           setStatusDetail('Готов слушать следующую фразу...');
           const resumeDelay = voiceOutputEnabled
             ? capabilities.isIos
-              ? 280
+              ? 180
               : capabilities.isMobile
-                ? 160
-                : 80
-            : 900;
+                ? 100
+                : 40
+            : 400;
           resumeTimerRef.current = window.setTimeout(() => {
             if (
               mountedRef.current &&
@@ -1371,6 +1387,21 @@ export function VoiceModeOverlay({
           }, resumeDelay);
         }
       } catch (err: unknown) {
+        if (turnTimedOut) {
+          if (
+            mountedRef.current &&
+            isOpenRef.current &&
+            sessionGenRef.current === sessionGen &&
+            turnGenRef.current === turnGen
+          ) {
+            stopTtsNodesKeepingVoiceLock();
+            clearBargeInMonitor();
+            setErrorText('Ответ занял слишком много времени. Попробуйте сказать фразу ещё раз.');
+            setPhaseSync('error');
+            setStatusDetail('Время ожидания истекло');
+          }
+          return;
+        }
         if (
           abortController.signal.aborted ||
           (err instanceof Error && err.name === 'AbortError')
@@ -1391,6 +1422,7 @@ export function VoiceModeOverlay({
         setPhaseSync('error');
         setStatusDetail('Ошибка голосового диалога');
       } finally {
+        clearTurnTimeout();
         if (activeTurnAbortRef.current === abortController) {
           activeTurnAbortRef.current = null;
         }
@@ -1469,7 +1501,7 @@ export function VoiceModeOverlay({
             void startListeningRef.current();
           }
         }
-      }, 900);
+      }, 550);
 
       try {
         if (!capabilities.isIos && !capabilities.isSafari && typeof rec.requestData === 'function') {
@@ -1806,8 +1838,8 @@ export function VoiceModeOverlay({
 
           targetAudioLevelRef.current = Math.min(1, rms * 6.0);
 
-          // Быстрая калибровка фонового шума комнаты за 180 мс с ограничением потолка, чтобы не терять тихую речь
-          if (!hasSpoken && now - startTime < 180) {
+          // Быстрая калибровка фонового шума комнаты за 120 мс с ограничением потолка, чтобы не терять тихую речь
+          if (!hasSpoken && now - startTime < 120) {
             noiseFloor = Math.min(0.022, Math.max(0.004, noiseFloor * 0.65 + rms * 1.3 * 0.35));
             return;
           }
@@ -1833,16 +1865,16 @@ export function VoiceModeOverlay({
           if (hasSpoken) {
             const silenceDuration = now - lastSpeechAt;
             const utteranceDuration = now - firstSpeechAt;
-            const requiredSilence = utteranceDuration >= 360 ? 430 : 500;
+            const requiredSilence = utteranceDuration >= 320 ? 310 : 380;
             if (
-              (silenceDuration >= requiredSilence && utteranceDuration >= 160) ||
+              (silenceDuration >= requiredSilence && utteranceDuration >= 140) ||
               utteranceDuration >= 45000
             ) {
               triggeringStop = true;
               commitCurrentListeningUtterance();
             }
           }
-        }, 45);
+        }, 30);
       } catch {
         // Если AudioContext не запустился, пользователь всегда может нажать «Отправить фразу»
       }
@@ -2013,8 +2045,8 @@ export function VoiceModeOverlay({
           initial={{ opacity: 0, scale: 0.985 }}
           animate={{ opacity: 1, scale: 1 }}
           exit={{ opacity: 0, scale: 0.985 }}
-          transition={{ duration: 0.26, ease: [0.16, 1, 0.3, 1] }}
-          className={`fixed inset-0 z-50 flex flex-col overflow-hidden bg-[var(--cx-bg)]/95 backdrop-blur-2xl text-[var(--cx-text)] pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] ${
+          transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
+          className={`fixed inset-0 z-50 flex flex-col overflow-hidden bg-[var(--cx-bg)]/96 backdrop-blur-md text-[var(--cx-text)] pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] will-change-transform ${
             isOpen ? '' : 'pointer-events-none'
           }`}
           role="dialog"
@@ -2027,7 +2059,7 @@ export function VoiceModeOverlay({
             className="pointer-events-none absolute inset-0 overflow-hidden transition-opacity duration-500"
           >
             <div
-              className="absolute left-1/2 top-[22%] h-[420px] w-[420px] -translate-x-1/2 -translate-y-1/2 rounded-full blur-[110px] transition-colors duration-700"
+              className="absolute left-1/2 top-[22%] h-[420px] w-[420px] -translate-x-1/2 -translate-y-1/2 rounded-full blur-[90px] will-change-[background,opacity] transition-[background,opacity] duration-700"
               style={{
                 background: isSpeaking
                   ? 'radial-gradient(circle, rgba(16,185,129,0.22) 0%, rgba(20,184,166,0.06) 60%, transparent 100%)'

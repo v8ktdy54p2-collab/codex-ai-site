@@ -29,15 +29,42 @@ export function isValidGeneratedFileId(id: string): boolean {
   return SAFE_FILE_ID_REGEX.test(id);
 }
 
+const fileMetaCache = new Map<string, StoredGeneratedFileRecord>();
+const MAX_META_CACHE_ENTRIES = 128;
+let trackedFileCount: number | null = null;
+let trackedTotalBytes = 0;
+
 function resolveSafePath(fileName: string): string | null {
-  if (!fileName || fileName.includes('..') || fileName.includes('/') || fileName.includes('\\')) {
+  if (!fileName || fileName.includes('..') || fileName.includes('/') || fileName.includes('\\') || fileName.includes('\0')) {
     return null;
   }
   const resolved = path.resolve(GENERATED_FILES_DIR, fileName);
   if (!resolved.startsWith(GENERATED_FILES_DIR + path.sep)) {
     return null;
   }
+  try {
+    if (fs.existsSync(resolved)) {
+      const realBase = fs.realpathSync(GENERATED_FILES_DIR);
+      const realResolved = fs.realpathSync(resolved);
+      if (!realResolved.startsWith(realBase + path.sep)) {
+        return null;
+      }
+      return realResolved;
+    }
+  } catch {
+    return null;
+  }
   return resolved;
+}
+
+function cacheMetaRecord(record: StoredGeneratedFileRecord): void {
+  if (fileMetaCache.has(record.id)) {
+    fileMetaCache.delete(record.id);
+  } else if (fileMetaCache.size >= MAX_META_CACHE_ENTRIES) {
+    const oldest = fileMetaCache.keys().next().value;
+    if (oldest) fileMetaCache.delete(oldest);
+  }
+  fileMetaCache.set(record.id, record);
 }
 
 export function toPublicMetadata(record: StoredGeneratedFileRecord): GeneratedFileMetadata {
@@ -79,9 +106,16 @@ export function generateDownloadToken(): string {
   return crypto.randomBytes(16).toString('hex');
 }
 
-function pruneOldFilesIfNeeded(): void {
+function pruneOldFilesIfNeeded(addedBytes = 0): void {
   try {
     ensureStorageDir();
+    if (trackedFileCount !== null) {
+      trackedFileCount += 1;
+      trackedTotalBytes += addedBytes;
+      if (trackedFileCount <= MAX_STORED_FILES && trackedTotalBytes <= MAX_TOTAL_STORAGE_BYTES) {
+        return;
+      }
+    }
     const entries = fs.readdirSync(GENERATED_FILES_DIR).filter((f) => f.endsWith('.meta.json'));
     if (entries.length <= MAX_STORED_FILES) {
       let totalBytes = 0;
@@ -95,16 +129,19 @@ function pruneOldFilesIfNeeded(): void {
           // ignore
         }
       }
+      trackedFileCount = entries.length;
+      trackedTotalBytes = totalBytes;
       if (totalBytes <= MAX_TOTAL_STORAGE_BYTES) return;
     }
 
-    const records: Array<{ metaName: string; binName: string; createdAt: number; size: number }> = [];
+    const records: Array<{ id: string; metaName: string; binName: string; createdAt: number; size: number }> = [];
     for (const name of entries) {
       const metaPath = resolveSafePath(name);
       if (!metaPath) continue;
       try {
         const rec = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as StoredGeneratedFileRecord;
         records.push({
+          id: rec.id || name.replace(/\.meta\.json$/, ''),
           metaName: name,
           binName: rec.binaryFileName || name.replace(/\.meta\.json$/, '.bin'),
           createdAt: Number(rec.createdAt) || 0,
@@ -112,6 +149,7 @@ function pruneOldFilesIfNeeded(): void {
         });
       } catch {
         records.push({
+          id: name.replace(/\.meta\.json$/, ''),
           metaName: name,
           binName: name.replace(/\.meta\.json$/, '.bin'),
           createdAt: 0,
@@ -136,9 +174,12 @@ function pruneOldFilesIfNeeded(): void {
       if (bp) {
         try { fs.unlinkSync(bp); } catch { /* ignore */ }
       }
+      fileMetaCache.delete(item.id);
       remainingCount -= 1;
       remainingBytes -= item.size;
     }
+    trackedFileCount = remainingCount;
+    trackedTotalBytes = remainingBytes;
   } catch {
     // ignore cleanup errors
   }
@@ -198,18 +239,26 @@ export function saveGeneratedFile(params: {
 
   fs.writeFileSync(binPath, params.buffer);
   fs.writeFileSync(metaPath, JSON.stringify(record), 'utf8');
-  pruneOldFilesIfNeeded();
+  cacheMetaRecord(record);
+  pruneOldFilesIfNeeded(params.buffer.length);
   return record;
 }
 
 export function loadGeneratedFileMeta(id: string): StoredGeneratedFileRecord | null {
   if (!isValidGeneratedFileId(id)) return null;
+  const cached = fileMetaCache.get(id);
+  if (cached) {
+    // Refresh LRU order
+    cacheMetaRecord(cached);
+    return cached;
+  }
   const metaPath = resolveSafePath(`${id}.meta.json`);
   if (!metaPath || !fs.existsSync(metaPath)) return null;
   try {
     const raw = fs.readFileSync(metaPath, 'utf8');
     const parsed = JSON.parse(raw) as StoredGeneratedFileRecord;
     if (!parsed || parsed.id !== id) return null;
+    cacheMetaRecord(parsed);
     return parsed;
   } catch {
     return null;

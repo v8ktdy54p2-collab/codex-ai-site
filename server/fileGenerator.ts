@@ -435,6 +435,16 @@ function evaluateSimpleFormula(
   return undefined;
 }
 
+const UNSAFE_FORMULA_RE =
+  /(?:\b(?:WEBSERVICE|HYPERLINK|IMPORTXML|IMPORTHTML|IMPORTDATA|IMPORTRANGE|IMPORTFEED|FILTERXML|RTD|CALL|REGISTER|REGISTER\.ID|EXEC|CMD|SHELL|DDE|DDEAUTO|SQL\.REQUEST|INFO|CELL)\s*\(|[|`]|(?:https?|ftp|file|javascript|data)\s*:)/i;
+
+function isSafeSpreadsheetFormula(formula: string): boolean {
+  const f = formula.trim();
+  if (!f || f.length > 240) return false;
+  if (UNSAFE_FORMULA_RE.test(f)) return false;
+  return /^[A-Za-z0-9_$\s:.,;()+\-*/^%<>="'&!]+$/.test(f);
+}
+
 function normalizeCellInput(raw: unknown): CellInput {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
@@ -443,6 +453,11 @@ function normalizeCellInput(raw: unknown): CellInput {
     const obj = raw as { formula?: unknown; cached?: unknown };
     const formula = String(obj.formula ?? '').trim().replace(/^=+/, '');
     if (!formula) return '';
+    if (!isSafeSpreadsheetFormula(formula)) {
+      return typeof obj.cached === 'number' || typeof obj.cached === 'string'
+        ? obj.cached
+        : '';
+    }
     return {
       formula,
       ...(typeof obj.cached === 'number' || typeof obj.cached === 'string'
@@ -452,7 +467,11 @@ function normalizeCellInput(raw: unknown): CellInput {
   }
   const s = String(raw).trim();
   if (s.startsWith('=') && s.length > 1) {
-    return { formula: s.slice(1).trim() };
+    const inner = s.slice(1).trim();
+    if (!isSafeSpreadsheetFormula(inner)) {
+      return `'${s}`;
+    }
+    return { formula: inner };
   }
   return s;
 }

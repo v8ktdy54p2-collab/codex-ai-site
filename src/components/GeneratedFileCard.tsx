@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BarChart3,
@@ -177,7 +177,7 @@ interface GeneratedFileCardProps {
   onRequestEdit?: (file: GeneratedFileMetadata) => void;
 }
 
-export function GeneratedFileCard({
+export const GeneratedFileCard = memo(function GeneratedFileCard({
   file,
   onPreview,
   onRequestEdit,
@@ -226,8 +226,8 @@ export function GeneratedFileCard({
     <motion.div
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-      className="mt-3 rounded-2xl border border-[var(--cx-border-strong)] bg-[var(--cx-card)] p-3.5 shadow-sm transition-colors hover:border-[var(--cx-accent-border)]"
+      transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+      className="mt-3 rounded-2xl border border-[var(--cx-border-strong)] bg-[var(--cx-card)] p-3.5 shadow-sm transition-colors duration-200 hover:border-[var(--cx-accent-border)]"
     >
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
         <div
@@ -294,7 +294,7 @@ export function GeneratedFileCard({
             type="button"
             onClick={() => void handleDownload()}
             disabled={downloading}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-3.5 text-xs font-semibold text-[var(--cx-on-accent)] shadow-sm transition-all hover:brightness-110 active:scale-[0.98] disabled:opacity-60"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-3.5 text-xs font-semibold text-[var(--cx-on-accent)] shadow-sm transition-[filter,transform,opacity] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:brightness-110 active:scale-[0.98] disabled:opacity-60"
           >
             {downloading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -307,7 +307,7 @@ export function GeneratedFileCard({
       </div>
     </motion.div>
   );
-}
+});
 
 interface PreviewPayload {
   id: string;
@@ -412,7 +412,8 @@ export function FilePreviewModal({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-6"
+          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/72 p-3 sm:p-6"
           onClick={onClose}
         >
           <motion.div
@@ -420,8 +421,8 @@ export function FilePreviewModal({
             initial={{ opacity: 0, scale: 0.96, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 12 }}
-            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[var(--cx-border-strong)] bg-[var(--cx-surface)] shadow-2xl"
+            transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[var(--cx-border-strong)] bg-[var(--cx-surface)] shadow-2xl will-change-transform"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-3 border-b border-[var(--cx-border)] px-4 py-3 sm:px-5">
@@ -459,7 +460,7 @@ export function FilePreviewModal({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+            <div className="flex-1 overflow-y-auto cx-scroll-area p-4 sm:p-5">
               {loading && (
                 <div className="flex items-center justify-center gap-2.5 py-16 text-sm text-[var(--cx-text-muted)]">
                   <Loader2 className="h-4.5 w-4.5 animate-spin text-[var(--cx-accent-text)]" />

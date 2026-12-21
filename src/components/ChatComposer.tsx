@@ -184,13 +184,16 @@ export function ChatComposer({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    if (!value) {
-      el.style.height = '38px';
-      return;
-    }
-    el.style.height = 'auto';
-    const nextHeight = Math.min(el.scrollHeight, 160);
-    el.style.height = `${Math.max(38, nextHeight)}px`;
+    const raf = window.requestAnimationFrame(() => {
+      if (!value) {
+        el.style.height = '38px';
+        return;
+      }
+      el.style.height = 'auto';
+      const nextHeight = Math.min(el.scrollHeight, 160);
+      el.style.height = `${Math.max(38, nextHeight)}px`;
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, [value]);
 
   useEffect(() => {
@@ -919,7 +922,7 @@ export function ChatComposer({
               initial={{ opacity: 0, y: 6, scale: 0.985 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 4, scale: 0.985 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
               role="alert"
               className={`mb-2 flex items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2 text-xs text-[var(--cx-text)] ${
                 isStandalone ? 'mx-2 mt-2 sm:mx-0 sm:mt-0' : ''
@@ -958,7 +961,7 @@ export function ChatComposer({
                 initial={{ opacity: 0, y: 6, scale: 0.985 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 4, scale: 0.985 }}
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                 className="mb-2 flex items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs"
                 role="status"
                 aria-live="polite"
@@ -995,14 +998,14 @@ export function ChatComposer({
                     <button
                       type="button"
                       onClick={() => stopRecording(true)}
-                      className="inline-flex min-h-[28px] items-center rounded-lg px-2.5 text-xs text-[var(--cx-text-body)] transition-all duration-150 hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)] active:scale-95 whitespace-nowrap"
+                      className="inline-flex min-h-[28px] items-center rounded-lg px-2.5 text-xs text-[var(--cx-text-body)] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)] active:scale-95 whitespace-nowrap"
                     >
                       Отмена
                     </button>
                     <button
                       type="button"
                       onClick={() => stopRecording(false)}
-                      className="inline-flex min-h-[28px] items-center gap-1 rounded-lg bg-rose-500/20 px-2.5 text-xs font-medium text-[var(--cx-text)] transition-all duration-150 hover:bg-rose-500/35 active:scale-95 whitespace-nowrap"
+                      className="inline-flex min-h-[28px] items-center gap-1 rounded-lg bg-rose-500/20 px-2.5 text-xs font-medium text-[var(--cx-text)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-rose-500/35 active:scale-95 whitespace-nowrap"
                     >
                       <Square className="h-2.5 w-2.5 fill-current text-rose-500" />
                       <span>Готово</span>
@@ -1020,16 +1023,18 @@ export function ChatComposer({
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 4 }}
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                 className="mb-2 flex flex-wrap gap-2 px-1.5 pt-1"
               >
+                <AnimatePresence mode="popLayout">
                 {attachments.map((att) => (
                   <motion.div
+                    layout
                     key={att.id}
                     initial={{ opacity: 0, scale: 0.92 }}
                     animate={{ opacity: 1, scale: 1 }}
                     exit={{ opacity: 0, scale: 0.92 }}
-                    transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                     className="group relative flex items-center gap-2.5 rounded-xl border border-[var(--cx-border-strong)] bg-[var(--cx-bg)] p-1.5 pr-8 max-w-[240px]"
                   >
                   {att.kind === 'image' && att.previewUrl ? (
@@ -1076,6 +1081,7 @@ export function ChatComposer({
                   </button>
                 </motion.div>
               ))}
+                </AnimatePresence>
               </motion.div>
             )}
           </AnimatePresence>
@@ -1098,7 +1104,7 @@ export function ChatComposer({
                 fileInputRef.current?.click();
               }}
               disabled={isStreaming || attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
-              className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
+              className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl transition-[background-color,color,opacity,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
                 isStreaming || attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE
                   ? 'text-[var(--cx-text-dim)] opacity-50 cursor-not-allowed'
                   : 'text-[var(--cx-text-muted)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-accent-text)]'
@@ -1132,7 +1138,7 @@ export function ChatComposer({
               onPaste={handlePaste}
               placeholder="Спросить Codex AI"
               aria-label="Спросить Codex AI"
-              className="max-h-[160px] min-h-[38px] flex-1 resize-none bg-transparent px-1 py-[8px] text-base md:text-[15px] leading-[22px] text-[var(--cx-text)] placeholder:text-[var(--cx-text-dim)] transition-[height] duration-100 ease-out focus:outline-none"
+              className="max-h-[160px] min-h-[38px] flex-1 resize-none bg-transparent px-1 py-[8px] text-base md:text-[15px] leading-[22px] text-[var(--cx-text)] placeholder:text-[var(--cx-text-dim)] focus:outline-none"
             />
 
             {!isStreaming && (
@@ -1140,7 +1146,7 @@ export function ChatComposer({
                 type="button"
                 onClick={handleMicToggle}
                 disabled={disabled || isTranscribing}
-                className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
+                className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl transition-[background-color,border-color,color,opacity,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
                   !voiceInputEnabled
                     ? 'text-[var(--cx-text-dim)] opacity-55 hover:bg-[var(--cx-hover)]'
                     : isRecording
@@ -1186,7 +1192,7 @@ export function ChatComposer({
                 type="button"
                 onClick={handleEnterVoiceMode}
                 disabled={disabled || isTranscribing}
-                className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl border transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
+                className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl border transition-[background-color,border-color,color,opacity,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
                   voiceInputEnabled
                     ? 'border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] text-[var(--cx-accent-text)] hover:bg-[var(--cx-accent-soft-hover)]'
                     : 'border-transparent text-[var(--cx-text-dim)] opacity-55 hover:bg-[var(--cx-hover)]'
@@ -1202,7 +1208,7 @@ export function ChatComposer({
               <button
                 type="button"
                 onClick={onStop}
-                className="inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl bg-[var(--cx-active)] text-[var(--cx-text)] transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:bg-[var(--cx-hover)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)]"
+                className="inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl bg-[var(--cx-active)] text-[var(--cx-text)] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[var(--cx-hover)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)]"
                 aria-label="Остановить генерацию"
                 title="Остановить генерацию"
               >
@@ -1216,7 +1222,7 @@ export function ChatComposer({
                   onSend();
                 }}
                 disabled={!canSend}
-                className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
+                className={`inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl transition-[filter,background-color,color,transform,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] ${
                   canSend
                     ? '[background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_12px_var(--cx-accent-glow)] hover:brightness-110 active:scale-95'
                     : 'bg-[var(--cx-hover)] text-[var(--cx-text-dim)] cursor-not-allowed'

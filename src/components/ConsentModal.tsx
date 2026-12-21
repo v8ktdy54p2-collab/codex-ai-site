@@ -44,8 +44,8 @@ export function ConsentModal({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-          className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center overflow-hidden bg-black/70 backdrop-blur-sm pt-[max(0.75rem,env(safe-area-inset-top))] px-0 pb-0 sm:p-4"
+          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+          className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center overflow-hidden bg-black/72 pt-[max(0.75rem,env(safe-area-inset-top))] px-0 pb-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="consent-modal-title"
@@ -60,8 +60,8 @@ export function ConsentModal({
             initial={{ opacity: 0, y: 20, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 16, scale: 0.97 }}
-            transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-            className="flex w-full max-w-lg max-h-full sm:max-h-[90dvh] flex-col overflow-hidden rounded-t-3xl sm:rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-surface)] text-[var(--cx-text)] shadow-2xl pb-safe"
+            transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
+            className="flex w-full max-w-lg max-h-full sm:max-h-[90dvh] flex-col overflow-hidden rounded-t-3xl sm:rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-surface)] text-[var(--cx-text)] shadow-2xl pb-safe will-change-transform"
           >
             {/* Шапка с индикатором шага */}
             <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--cx-border)] px-4 py-3.5 sm:px-5 sm:py-4">
@@ -93,7 +93,7 @@ export function ConsentModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[var(--cx-text-muted)] transition-all duration-150 hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)] active:scale-95"
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[var(--cx-text-muted)] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)] active:scale-95"
                 aria-label="Закрыть окно"
               >
                 <X className="h-5 w-5" />
@@ -115,7 +115,7 @@ export function ConsentModal({
             )}
 
             {/* Основное содержимое */}
-            <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5">
+            <div className="flex-1 overflow-y-auto cx-scroll-area px-4 py-4 sm:px-5 sm:py-5">
               <AnimatePresence mode="wait">
                 {isPrivacyStep ? (
                   <motion.div
@@ -123,7 +123,7 @@ export function ConsentModal({
                     initial={{ opacity: 0, x: -8 }}
                     animate={{ opacity: 1, x: 0 }}
                     exit={{ opacity: 0, x: 8 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                     className="space-y-3.5 text-sm leading-relaxed text-[var(--cx-text-body)]"
                   >
                     <p>
@@ -195,7 +195,7 @@ export function ConsentModal({
                     initial={{ opacity: 0, x: 8 }}
                     animate={{ opacity: 1, x: 0 }}
                     exit={{ opacity: 0, x: -8 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                     className="space-y-3.5 text-sm leading-relaxed text-[var(--cx-text-body)]"
                   >
                     <p>
@@ -257,7 +257,7 @@ export function ConsentModal({
                   <button
                     type="button"
                     onClick={onClose}
-                    className="inline-flex min-h-[42px] items-center justify-center rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-5 text-sm font-medium text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_12px_var(--cx-accent-glow)] transition-all hover:brightness-110 active:scale-[0.98]"
+                    className="inline-flex min-h-[42px] items-center justify-center rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-5 text-sm font-medium text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_12px_var(--cx-accent-glow)] transition-[filter,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:brightness-110 active:scale-[0.98]"
                   >
                     Закрыть
                   </button>
@@ -274,7 +274,7 @@ export function ConsentModal({
                   <button
                     type="button"
                     onClick={onAcceptPrivacy}
-                    className="inline-flex min-h-[42px] items-center justify-center rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-5 text-sm font-medium text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_12px_var(--cx-accent-glow)] transition-all hover:brightness-110 active:scale-[0.98]"
+                    className="inline-flex min-h-[42px] items-center justify-center rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-5 text-sm font-medium text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_12px_var(--cx-accent-glow)] transition-[filter,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:brightness-110 active:scale-[0.98]"
                   >
                     Принять и продолжить
                   </button>
@@ -291,7 +291,7 @@ export function ConsentModal({
                   <button
                     type="button"
                     onClick={onAcceptCookies}
-                    className="inline-flex min-h-[42px] items-center justify-center rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-5 text-sm font-medium text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_12px_var(--cx-accent-glow)] transition-all hover:brightness-110 active:scale-[0.98]"
+                    className="inline-flex min-h-[42px] items-center justify-center rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-5 text-sm font-medium text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_12px_var(--cx-accent-glow)] transition-[filter,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:brightness-110 active:scale-[0.98]"
                   >
                     Принять Cookie
                   </button>

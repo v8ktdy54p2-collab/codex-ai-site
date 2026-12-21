@@ -23,13 +23,6 @@ import {
   generateOrEditFiles,
   type PreviousFileRef,
 } from './server/fileGenerator.ts';
-import {
-  askAboutSimulation,
-  generateOrEditSimulation,
-  repairSimulation,
-  type SandboxAskHistoryItem,
-  type SandboxSimulationPayload,
-} from './server/sandboxGenerator.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -264,7 +257,7 @@ function isCasualOrNonSearchQuery(rawText: string): boolean {
   }
 
   if (
-    /^(?:переведи|сочини|придумай|исправь\s+ошибки|проверь\s+текст|сократи\s+текст|перепиши|напиши\s+(?:стих|стихотворение|код|функцию|скрипт|программу|текст|письмо|сочинение|эссе|сказку|шутку|анекдот|поздравление)|расскажи\s+(?:анекдот|шутку|сказку))(?=\s|$|[.,!?])/iu.test(
+    /^(?:переведи|сочини|придумай|исправь\s+ошибки|проверь\s+текст|сократи\s+текст|перепиши|напиши\s+(?:мне\s+)?(?:стих|стихотворение|код|функцию|скрипт|программу|сайт|приложение|текст|письмо|сочинение|эссе|сказку|шутку|анекдот|поздравление)|помоги\s+(?:мне\s+)?(?:создать|сделать|написать|разработать)|расскажи\s+(?:анекдот|шутку|сказку))(?=\s|$|[.,!?])/iu.test(
       withoutGreeting,
     ) &&
     !isFreshInfoQuery(withoutGreeting)
@@ -341,6 +334,84 @@ interface NewsFetchResult {
   snippets: string[];
 }
 
+function isBlockedExternalHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    ) {
+      return true;
+    }
+  }
+  if (host.includes(':')) {
+    if (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.includes('::ffff:127.') ||
+      host.includes('::ffff:10.') ||
+      host.includes('::ffff:169.254.') ||
+      host.includes('::ffff:192.168.')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function fetchTextWithLimit(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  maxBytes = 1_500_000,
+): Promise<string | null> {
+  let currentUrl = new URL(url);
+  for (let hop = 0; hop <= 3; hop++) {
+    if (currentUrl.protocol !== 'https:' || isBlockedExternalHost(currentUrl.hostname)) {
+      return null;
+    }
+    const resp = await fetch(currentUrl.toString(), {
+      headers,
+      signal,
+      redirect: 'manual',
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get('location');
+      if (!location || hop === 3) return null;
+      currentUrl = new URL(location, currentUrl);
+      continue;
+    }
+    if (!resp.ok) return null;
+    const contentLength = Number(resp.headers.get('content-length') || '0');
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) return null;
+    const text = await resp.text();
+    return text.length > maxBytes ? text.slice(0, maxBytes) : text;
+  }
+  return null;
+}
+
 async function fetchRssDirectFeed(
   feedUrl: string,
   domain: string,
@@ -348,12 +419,8 @@ async function fetchRssDirectFeed(
   signal: AbortSignal,
 ): Promise<NewsFetchResult> {
   try {
-    const resp = await fetch(feedUrl, {
-      headers: { 'User-Agent': 'CodexAI/1.0' },
-      signal,
-    });
-    if (!resp.ok) return { sources: [], snippets: [] };
-    const xml = await resp.text();
+    const xml = await fetchTextWithLimit(feedUrl, { 'User-Agent': 'CodexAI/1.0' }, signal);
+    if (!xml) return { sources: [], snippets: [] };
     const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
     if (items.length === 0) return { sources: [], snippets: [] };
 
@@ -403,12 +470,8 @@ async function fetchGoogleNewsSources(
         : `https://news.google.com/rss/search?q=${encodeURIComponent(rssQuery)}&hl=ru&gl=RU&ceid=RU:ru`;
     }
 
-    const resp = await fetch(url, {
-      headers: { 'User-Agent': 'CodexAI/1.0' },
-      signal,
-    });
-    if (!resp.ok) return { sources: [], snippets: [] };
-    const xml = await resp.text();
+    const xml = await fetchTextWithLimit(url, { 'User-Agent': 'CodexAI/1.0' }, signal);
+    if (!xml) return { sources: [], snippets: [] };
     const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
     if (items.length === 0) return { sources: [], snippets: [] };
 
@@ -1086,13 +1149,192 @@ async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
 
-  app.use((_req, res, next) => {
+  const getRequestHost = (req: Request): string => {
+    const xfHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    return (xfHost || String(req.headers.host || '')).toLowerCase();
+  };
+
+  const getAllowedAppHosts = (req: Request): Set<string> => {
+    const hosts = new Set<string>();
+    const reqHost = getRequestHost(req);
+    if (reqHost) hosts.add(reqHost);
+    const appUrlRaw = process.env.APP_URL?.trim();
+    if (appUrlRaw) {
+      try {
+        hosts.add(new URL(appUrlRaw).host.toLowerCase());
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    return hosts;
+  };
+
+  const getClientIpKey = (req: Request): string => {
+    const rawXf = String(req.headers['x-forwarded-for'] || '').trim();
+    if (rawXf) {
+      // Use the rightmost proxy-appended hop so clients cannot spoof the leftmost IP
+      const parts = rawXf
+        .split(',')
+        .map((p) => p.trim())
+        .filter((p) => /^[a-fA-F0-9:.]{3,45}$/.test(p));
+      if (parts.length > 0) {
+        return parts[parts.length - 1];
+      }
+    }
+    const remote = String(req.socket.remoteAddress || '').trim();
+    return (/^[a-fA-F0-9:.]{3,45}$/.test(remote) ? remote : 'unknown').slice(0, 64);
+  };
+
+  const createRateLimiter = (windowMs: number, maxRequests: number, label: string) => {
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    const MAX_KEYS = 10_000;
+    return (req: Request, res: Response, next: NextFunction): void => {
+      const now = Date.now();
+      const key = getClientIpKey(req);
+      let entry = buckets.get(key);
+      if (!entry || now >= entry.resetAt) {
+        if (buckets.size >= MAX_KEYS) {
+          for (const [k, v] of buckets.entries()) {
+            if (now >= v.resetAt) buckets.delete(k);
+          }
+          if (buckets.size >= MAX_KEYS) {
+            const firstKey = buckets.keys().next().value;
+            if (firstKey) buckets.delete(firstKey);
+          }
+        }
+        entry = { count: 0, resetAt: now + windowMs };
+        buckets.set(key, entry);
+      }
+      entry.count += 1;
+      if (entry.count > maxRequests) {
+        const retrySec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retrySec));
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          error: `Слишком много запросов (${label}). Подождите ${retrySec} сек. и попробуйте снова.`,
+        });
+        return;
+      }
+      next();
+    };
+  };
+
+  const chatLimiter = createRateLimiter(60_000, 30, 'чат');
+  const voiceLimiter = createRateLimiter(60_000, 30, 'голос');
+  const memoryLimiter = createRateLimiter(60_000, 30, 'память');
+  const authCookieLimiter = createRateLimiter(60_000, 40, 'сессия');
+  const presenceLimiter = createRateLimiter(60_000, 60, 'присутствие');
+  const filesLimiter = createRateLimiter(60_000, 120, 'файлы');
+
+  const enforceSameOriginApi = (req: Request, res: Response, next: NextFunction): void => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      next();
+      return;
+    }
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetchSite === 'cross-site') {
+      res.status(403).json({
+        code: 'CSRF_BLOCKED',
+        error: 'Межсайтовый запрос отклонён политикой безопасности.',
+      });
+      return;
+    }
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && originHeader.trim()) {
+      let originHost = '';
+      try {
+        originHost = new URL(originHeader).host.toLowerCase();
+      } catch {
+        res.status(403).json({
+          code: 'INVALID_ORIGIN',
+          error: 'Некорректный заголовок Origin.',
+        });
+        return;
+      }
+      const allowed = getAllowedAppHosts(req);
+      if (originHost && !allowed.has(originHost)) {
+        res.status(403).json({
+          code: 'CSRF_ORIGIN_MISMATCH',
+          error: 'Запрос с недоверенного домена отклонён.',
+        });
+        return;
+      }
+    } else if (typeof req.headers.referer === 'string' && req.headers.referer.trim()) {
+      let refererHost = '';
+      try {
+        refererHost = new URL(req.headers.referer).host.toLowerCase();
+      } catch {
+        refererHost = '';
+      }
+      const allowed = getAllowedAppHosts(req);
+      if (refererHost && !allowed.has(refererHost)) {
+        res.status(403).json({
+          code: 'CSRF_REFERER_MISMATCH',
+          error: 'Запрос с недоверенного источника отклонён.',
+        });
+        return;
+      }
+    }
+    next();
+  };
+
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=(), microphone=(self)');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+    if (req.secure || xfProto.includes('https')) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
+  // Fast async gzip compression for JSON API responses >= 1 KB (never touches SSE or audio streams)
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const accept = String(req.headers['accept-encoding'] || '');
+    if (!accept.includes('gzip')) {
+      next();
+      return;
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.headersSent || res.getHeader('Content-Encoding')) {
+        return origJson(body);
+      }
+      let serialized: string;
+      try {
+        serialized = JSON.stringify(body);
+      } catch {
+        return origJson(body);
+      }
+      const byteLen = Buffer.byteLength(serialized, 'utf8');
+      if (byteLen < 1024) {
+        return origJson(body);
+      }
+      zlib.gzip(serialized, { level: 6 }, (err, compressed) => {
+        if (err || res.headersSent) {
+          if (!res.headersSent) {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.send(serialized);
+          }
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(compressed.length));
+        res.end(compressed);
+      });
+      return res;
+    }) as typeof res.json;
+    next();
+  });
+
+  const sessionReadLimiter = createRateLimiter(60_000, 90, 'авторизация');
+  app.use('/api', enforceSameOriginApi);
+  app.use(express.json({ limit: '1mb' }));
 
   const serverControlState = {
     startedAt: Date.now(),
@@ -1175,10 +1417,24 @@ async function startServer(): Promise<void> {
     }
   };
 
+  const verifiedTokenCache = new Map<string, { user: VerifiedFirebaseUser; expiresAt: number }>();
+  const MAX_VERIFIED_TOKEN_CACHE = 500;
+
   const verifyFirebaseIdToken = async (rawToken: string): Promise<VerifiedFirebaseUser | null> => {
     try {
+      if (!rawToken || rawToken.length > 4096) return null;
       const projectId = firebaseCfg.projectId?.trim();
       if (!projectId) return null;
+
+      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+      const nowMs = Date.now();
+      const cached = verifiedTokenCache.get(tokenHash);
+      if (cached && cached.expiresAt > nowMs) {
+        return cached.user;
+      }
+      if (cached) {
+        verifiedTokenCache.delete(tokenHash);
+      }
 
       const parts = rawToken.split('.');
       if (parts.length !== 3) return null;
@@ -1202,7 +1458,7 @@ async function startServer(): Promise<void> {
         return null;
       }
 
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = Math.floor(nowMs / 1000);
       if (payload.aud !== projectId) return null;
       if (payload.iss !== `https://securetoken.google.com/${projectId}`) return null;
       if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
@@ -1234,12 +1490,19 @@ async function startServer(): Promise<void> {
       const emailVerified = payload.email_verified === true;
       const isDeveloper = emailVerified && email.length > 0 && email === DEVELOPER_EMAIL;
 
-      return {
+      const verifiedUser: VerifiedFirebaseUser = {
         uid: payload.sub,
         email,
         emailVerified,
         role: isDeveloper ? 'developer' : 'user',
       };
+      if (verifiedTokenCache.size >= MAX_VERIFIED_TOKEN_CACHE) {
+        const firstKey = verifiedTokenCache.keys().next().value;
+        if (firstKey) verifiedTokenCache.delete(firstKey);
+      }
+      const ttlMs = Math.min(60_000, Math.max(1000, (payload.exp - nowSec) * 1000));
+      verifiedTokenCache.set(tokenHash, { user: verifiedUser, expiresAt: nowMs + ttlMs });
+      return verifiedUser;
     } catch {
       return null;
     }
@@ -1318,25 +1581,46 @@ async function startServer(): Promise<void> {
     next();
   };
 
-  const getSessionSecretKey = (): Buffer => {
-    const seed = [
-      'codex-ai-auth-cookie-v2',
-      firebaseCfg.projectId || 'codex',
-      firebaseCfg.appId || 'app',
-      firebaseCfg.apiKey || 'key',
-      process.env.SESSION_SECRET || 'persistent-session',
-    ].join(':');
-    return crypto.createHash('sha256').update(seed).digest();
+  const SESSION_SECRET_DIR = path.resolve(__dirname, '.data');
+  const SESSION_SECRET_FILE = path.resolve(SESSION_SECRET_DIR, '.session-secret');
+  let cachedRuntimeSessionSecret: string | null = null;
+
+  const getRuntimeSessionSecret = (): string => {
+    const envSecret = process.env.SESSION_SECRET?.trim();
+    if (envSecret && envSecret.length >= 16) {
+      return envSecret;
+    }
+    if (cachedRuntimeSessionSecret) {
+      return cachedRuntimeSessionSecret;
+    }
+    try {
+      if (
+        SESSION_SECRET_FILE.startsWith(SESSION_SECRET_DIR + path.sep) &&
+        fs.existsSync(SESSION_SECRET_FILE)
+      ) {
+        const stored = fs.readFileSync(SESSION_SECRET_FILE, 'utf8').trim();
+        if (/^[a-f0-9]{64,}$/i.test(stored)) {
+          cachedRuntimeSessionSecret = stored;
+          return stored;
+        }
+      }
+      fs.mkdirSync(SESSION_SECRET_DIR, { recursive: true });
+      const generated = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(SESSION_SECRET_FILE, generated, { encoding: 'utf8', mode: 0o600 });
+      cachedRuntimeSessionSecret = generated;
+      return generated;
+    } catch {
+      cachedRuntimeSessionSecret = crypto.randomBytes(32).toString('hex');
+      return cachedRuntimeSessionSecret;
+    }
   };
 
-  const getLegacySessionSecretKey = (): Buffer => {
-    const seed = [
-      'codex-ai-auth-cookie-v1',
-      firebaseCfg.projectId || 'codex',
-      firebaseCfg.appId || 'app',
-      process.env.SESSION_SECRET || process.env.GEMINI_API_KEY || 'fallback-seed',
-    ].join(':');
-    return crypto.createHash('sha256').update(seed).digest();
+  let cachedSessionKey: Buffer | null = null;
+  const getSessionSecretKey = (): Buffer => {
+    if (cachedSessionKey) return cachedSessionKey;
+    const secret = getRuntimeSessionSecret();
+    cachedSessionKey = crypto.createHash('sha256').update(`codex-ai-auth-cookie-v3:${secret}`).digest();
+    return cachedSessionKey;
   };
 
   const packWithKey = (payload: { key: string; value: string }, secretKey: Buffer): string | null => {
@@ -1392,7 +1676,7 @@ async function startServer(): Promise<void> {
       const decipher = crypto.createDecipheriv('aes-256-gcm', secretKey, iv);
       decipher.setAuthTag(tag);
       const compressed = Buffer.concat([decipher.update(encrypted), decipher.final()]);
-      const jsonStr = zlib.inflateRawSync(compressed).toString('utf8');
+      const jsonStr = zlib.inflateRawSync(compressed, { maxOutputLength: 32 * 1024 }).toString('utf8');
       const parsed = JSON.parse(jsonStr) as { key?: unknown; value?: unknown };
       if (typeof parsed.key === 'string' && typeof parsed.value === 'string') {
         return { key: parsed.key, value: parsed.value };
@@ -1403,15 +1687,12 @@ async function startServer(): Promise<void> {
     }
   };
 
-  const decryptAuthCookiePayload = (token: string): { key: string; value: string; legacy?: boolean } | null => {
+  const decryptAuthCookiePayload = (token: string): { key: string; value: string } | null => {
     try {
+      if (!token || token.length > 4096) return null;
       const buf = Buffer.from(token, 'base64url');
       if (buf.length < 29) return null;
-      const primary = decryptWithKey(buf, getSessionSecretKey());
-      if (primary) return primary;
-      const legacy = decryptWithKey(buf, getLegacySessionSecretKey());
-      if (legacy) return { ...legacy, legacy: true };
-      return null;
+      return decryptWithKey(buf, getSessionSecretKey());
     } catch {
       return null;
     }
@@ -1446,7 +1727,7 @@ async function startServer(): Promise<void> {
     ]);
   };
 
-  app.get('/api/auth/session', (req: Request, res: Response) => {
+  app.get('/api/auth/session', sessionReadLimiter, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const cookies = parseCookies(req.headers.cookie);
     const rawToken = cookies.codex_auth_p || cookies.codex_auth_s;
@@ -1471,7 +1752,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/auth/session', (req: Request, res: Response) => {
+  app.post('/api/auth/session', authCookieLimiter, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = req.body as { key?: unknown; value?: unknown };
     const key = typeof body?.key === 'string' ? body.key.trim() : '';
@@ -1485,19 +1766,39 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    let parsedUid = '';
+    let embeddedAccessToken = '';
     try {
-      const parsed = JSON.parse(value) as { uid?: unknown; stsTokenManager?: { refreshToken?: unknown } };
+      const parsed = JSON.parse(value) as {
+        uid?: unknown;
+        stsTokenManager?: { refreshToken?: unknown; accessToken?: unknown };
+      };
       if (
         typeof parsed?.uid !== 'string' ||
-        !parsed.uid ||
+        !/^[a-zA-Z0-9_-]{4,128}$/.test(parsed.uid) ||
         typeof parsed?.stsTokenManager?.refreshToken !== 'string' ||
         !parsed.stsTokenManager.refreshToken
       ) {
         res.status(400).json({ ok: false });
         return;
       }
+      parsedUid = parsed.uid;
+      if (typeof parsed.stsTokenManager.accessToken === 'string') {
+        embeddedAccessToken = parsed.stsTokenManager.accessToken.trim();
+      }
     } catch {
       res.status(400).json({ ok: false });
+      return;
+    }
+
+    const tokenToVerify = extractBearerToken(req) || embeddedAccessToken;
+    if (!tokenToVerify) {
+      res.status(401).json({ ok: false, error: 'Требуется действующий токен авторизации.' });
+      return;
+    }
+    const verified = await verifyFirebaseIdToken(tokenToVerify);
+    if (!verified || verified.uid !== parsedUid) {
+      res.status(401).json({ ok: false, error: 'Не удалось подтвердить сессию пользователя.' });
       return;
     }
 
@@ -1511,7 +1812,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.delete('/api/auth/session', (req: Request, res: Response) => {
+  app.delete('/api/auth/session', authCookieLimiter, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     setSessionCookies(req, res, '', 0);
     res.json({ ok: true });
@@ -1533,7 +1834,7 @@ async function startServer(): Promise<void> {
     ]);
   };
 
-  app.get('/api/consent', (req: Request, res: Response) => {
+  app.get('/api/consent', sessionReadLimiter, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const cookies = parseCookies(req.headers.cookie);
     const raw = cookies.codex_consent_p || cookies.codex_consent_s || '';
@@ -1550,7 +1851,7 @@ async function startServer(): Promise<void> {
     res.json({ privacyAccepted, cookieAccepted });
   });
 
-  app.post('/api/consent', (req: Request, res: Response) => {
+  app.post('/api/consent', authCookieLimiter, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = req.body as { privacyAccepted?: unknown; cookieAccepted?: unknown };
     const cookies = parseCookies(req.headers.cookie);
@@ -1592,7 +1893,7 @@ async function startServer(): Promise<void> {
     return created;
   };
 
-  app.get('/api/files/:id/download', async (req: Request, res: Response) => {
+  app.get('/api/files/:id/download', filesLimiter, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     const id = String(req.params.id || '').trim();
@@ -1627,13 +1928,19 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    if (['html', 'xml', 'md', 'txt', 'csv', 'json'].includes(record.format)) {
+      res.setHeader(
+        'Content-Security-Policy',
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+      );
+    }
     res.setHeader('Content-Type', record.mimeType);
     res.setHeader('Content-Length', String(buf.length));
     res.setHeader('Content-Disposition', createContentDisposition(record.filename));
     res.send(buf);
   });
 
-  app.get('/api/files/:id/preview', async (req: Request, res: Response) => {
+  app.get('/api/files/:id/preview', filesLimiter, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     const id = String(req.params.id || '').trim();
@@ -1766,7 +2073,7 @@ async function startServer(): Promise<void> {
     res.json({ ...baseInfo, previewKind: 'none' });
   });
 
-  app.get('/api/auth/role', async (req: Request, res: Response) => {
+  app.get('/api/auth/role', sessionReadLimiter, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const token = extractBearerToken(req);
     if (!token) {
@@ -1832,6 +2139,8 @@ async function startServer(): Promise<void> {
     modelDailyExhaustedUntil.clear();
     modelOverloadedUntil.clear();
     firebaseCertsCache = null;
+    verifiedTokenCache.clear();
+    cachedSessionKey = null;
     transcribePrimaryUnavailable = false;
     serverControlState.lastReloadAt = Date.now();
     serverControlState.reloadCount += 1;
@@ -2091,7 +2400,7 @@ async function startServer(): Promise<void> {
     };
   };
 
-  app.post('/api/presence', async (req: Request, res: Response) => {
+  app.post('/api/presence', presenceLimiter, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       visitorId?: unknown;
@@ -2156,14 +2465,19 @@ async function startServer(): Promise<void> {
     const deviceType: 'mobile' | 'desktop' =
       /Android|iPhone|iPad|iPod|Mobile|Opera Mini|IEMobile/i.test(ua) ? 'mobile' : 'desktop';
 
-    activeTabs.set(tabMapKey, {
-      actorHash,
-      actorType,
-      tabId,
-      lastSeen: now,
-      deviceType,
-    });
-    recentActors.set(actorHash, { actorType, lastSeen: now });
+    pruneActivePresence(now);
+    if (activeTabs.size < 5000 || activeTabs.has(tabMapKey)) {
+      activeTabs.set(tabMapKey, {
+        actorHash,
+        actorType,
+        tabId,
+        lastSeen: now,
+        deviceType,
+      });
+    }
+    if (recentActors.size < 20000 || recentActors.has(actorHash)) {
+      recentActors.set(actorHash, { actorType, lastSeen: now });
+    }
 
     let changed = false;
     if (actorType === 'user') {
@@ -2188,7 +2502,11 @@ async function startServer(): Promise<void> {
     }
 
     pruneActivePresence(now);
-    const currentOnlineActors = new Set(Array.from(activeTabs.values()).map((t) => t.actorHash)).size;
+    const onlineSet = new Set<string>();
+    for (const tab of activeTabs.values()) {
+      onlineSet.add(tab.actorHash);
+    }
+    const currentOnlineActors = onlineSet.size;
     if (currentOnlineActors > peakOnlineCount) {
       peakOnlineCount = currentOnlineActors;
       peakOnlineAtMs = now;
@@ -2686,7 +3004,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/chat', parseChatMiddleware, async (req: Request, res: Response) => {
+  app.post('/api/chat', chatLimiter, parseChatMiddleware, async (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
       res.status(503).json({
         code: 'SERVER_PAUSED',
@@ -2748,11 +3066,12 @@ async function startServer(): Promise<void> {
     }> = [];
 
     for (const file of uploadedFiles) {
+      const safeOrigName = (file.originalname || 'file').replace(/[\r\n\t\x00-\x1f]/g, '').slice(0, 120);
       const resolved = resolveFileCategory(file);
       if (!resolved) {
         res.status(400).json({
           code: 'UNSUPPORTED_FORMAT',
-          error: `Формат файла «${file.originalname}» не поддерживается. Разрешены изображения, видео, PDF, TXT и DOCX.`,
+          error: `Формат файла «${safeOrigName}» не поддерживается. Разрешены изображения, видео, PDF, TXT и DOCX.`,
         });
         return;
       }
@@ -2762,7 +3081,7 @@ async function startServer(): Promise<void> {
         const maxMb = Math.round(maxAllowed / (1024 * 1024));
         res.status(400).json({
           code: 'FILE_TOO_LARGE',
-          error: `Файл «${file.originalname}» превышает лимит в ${maxMb} МБ.`,
+          error: `Файл «${safeOrigName}» превышает лимит в ${maxMb} МБ.`,
         });
         return;
       }
@@ -3129,15 +3448,23 @@ async function startServer(): Promise<void> {
       const preferFastVoiceModel = voiceMode && validatedFiles.length === 0;
       const primaryModel =
         preferFastVoiceModel &&
-        !isModelDailyExhausted('gemini-3.1-flash-lite') &&
-        !isModelOverloaded('gemini-3.1-flash-lite')
-          ? 'gemini-3.1-flash-lite'
-          : requestedModel;
+        !isModelDailyExhausted('gemini-3.5-flash-lite') &&
+        !isModelOverloaded('gemini-3.5-flash-lite')
+          ? 'gemini-3.5-flash-lite'
+          : preferFastVoiceModel &&
+              !isModelDailyExhausted('gemini-3.1-flash-lite') &&
+              !isModelOverloaded('gemini-3.1-flash-lite')
+            ? 'gemini-3.1-flash-lite'
+            : requestedModel;
       const secondaryModel =
-        primaryModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+        primaryModel === 'gemini-3.5-flash-lite'
+          ? 'gemini-3.1-flash-lite'
+          : primaryModel === 'gemini-4-hydrogen'
+            ? 'gemini-3.1-flash-lite'
+            : 'gemini-4-hydrogen';
 
       const getThinkingFor = (model: string, isPrimaryAttempt: boolean): ThinkingLevel =>
-        model === 'gemini-4-hydrogen'
+        model === 'gemini-4-hydrogen' || model === 'gemini-3.7-flash' || model === 'gemini-3.8-flash'
           ? voiceMode
             ? ThinkingLevel.LOW
             : isPrimaryAttempt
@@ -3157,10 +3484,10 @@ async function startServer(): Promise<void> {
           return 18000;
         }
         if (voiceMode) {
-          const voiceTimeouts = [4200, 5500, 7000, 8500];
+          const voiceTimeouts = [3200, 4200, 5500, 7000];
           return voiceTimeouts[Math.min(attemptIndex, voiceTimeouts.length - 1)];
         }
-        const baseTimeouts = [10000, 12000, 15000, 18000];
+        const baseTimeouts = [4500, 6000, 7500, 9000];
         return baseTimeouts[Math.min(attemptIndex, baseTimeouts.length - 1)];
       };
 
@@ -3220,7 +3547,7 @@ async function startServer(): Promise<void> {
 
       let initialWebContext = '';
       if (shouldSearchWeb) {
-        const searchCapMs = voiceMode ? 550 : isFreshPrompt ? 1000 : 650;
+        const searchCapMs = voiceMode ? 320 : isFreshPrompt ? 700 : 420;
         try {
           const searchResult = await Promise.race([
             fetchMultiSiteSourcesFallback(finalUserText, abortController.signal),
@@ -3258,8 +3585,12 @@ async function startServer(): Promise<void> {
         const remainingMs = () => Math.max(1000, timeoutMs - (Date.now() - attemptStart));
 
         try {
+          const modelClient =
+            model === 'gemini-3.5-flash-lite'
+              ? getGeminiClientWithVersion(apiKey, 'v1beta')
+              : ai;
           const stream = await raceWithTimeout(
-            ai.models.generateContentStream({
+            modelClient.models.generateContentStream({
               model,
               contents,
               config: {
@@ -3290,6 +3621,7 @@ async function startServer(): Promise<void> {
           const status = extractStatus(err);
           const isOverload =
             status === 503 ||
+            isTimeoutLikeError(err) ||
             getErrorMessage(err).includes('UNAVAILABLE') ||
             getErrorMessage(err).includes('high demand');
           if (isOverload && model !== 'gemini-3.1-flash-lite') {
@@ -3352,8 +3684,8 @@ async function startServer(): Promise<void> {
             laneConfigs.push({
               model: secondaryModel,
               thinking: secThinking,
-              timeoutMs: 9000,
-              delayMs: 3800,
+              timeoutMs: 7000,
+              delayMs: 1800,
             });
           }
         } else {
@@ -3372,21 +3704,23 @@ async function startServer(): Promise<void> {
             laneConfigs.push({
               model: secondaryModel,
               thinking: secThinking,
-              timeoutMs: secondaryModel === 'gemini-4-hydrogen' ? 9000 : 10000,
+              timeoutMs: secondaryModel === 'gemini-4-hydrogen' ? 4500 : 5500,
               delayMs: voiceMode
-                ? 750
+                ? primaryModel === 'gemini-3.5-flash-lite'
+                  ? 1100
+                  : 600
                 : primaryModel === 'gemini-4-hydrogen'
                   ? isDeepThinking
-                    ? 9000
-                    : 5500
-                  : 4500,
+                    ? 3000
+                    : 1100
+                  : 1000,
             });
-          } else if (primaryModel === 'gemini-3.1-flash-lite') {
+          } else if (primaryModel === 'gemini-3.1-flash-lite' || primaryModel === 'gemini-3.5-flash-lite') {
             laneConfigs.push({
               model: primaryModel,
               thinking: priThinking,
-              timeoutMs: 9000,
-              delayMs: 3800,
+              timeoutMs: 5500,
+              delayMs: 1200,
             });
           }
         }
@@ -3550,6 +3884,9 @@ async function startServer(): Promise<void> {
       for (let idx = 0; idx < maxAttempts; idx++) {
         try {
           const opened = await openFirstTextChunk(activeModel, activeThinking, firstChunkTimeoutMs);
+          if (!opened.firstDelta) {
+            throw new Error('EMPTY_RESPONSE');
+          }
           await drainOpenedStream(opened);
           lastAttemptError = null;
           break;
@@ -3696,7 +4033,7 @@ async function startServer(): Promise<void> {
 
   let transcribePrimaryUnavailable = false;
 
-  app.post('/api/transcribe', (req: Request, res: Response) => {
+  app.post('/api/transcribe', voiceLimiter, (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
       res.status(503).json({
         code: 'SERVER_PAUSED',
@@ -3774,8 +4111,35 @@ async function startServer(): Promise<void> {
         mimeType = 'audio/webm';
       }
 
-      const ai = getGeminiClient(apiKey);
       const wantsStream = req.query.stream === '1';
+
+      // Fast-path silence gate for PCM WAV to avoid slow API calls and hallucinated text
+      if (mimeType === 'audio/wav' && buf.length > 44) {
+        let peak = 0;
+        const end = buf.length - 1;
+        for (let i = 44; i < end; i += 2) {
+          const abs = Math.abs(buf.readInt16LE(i));
+          if (abs > peak) {
+            peak = abs;
+            if (peak > 40) break;
+          }
+        }
+        if (peak <= 40) {
+          serverControlState.activeRequests = Math.max(0, serverControlState.activeRequests - 1);
+          if (wantsStream) {
+            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
+            res.write('data: {"text":"","done":true}\n\ndata: [DONE]\n\n');
+            res.end();
+          } else {
+            res.json({ text: '' });
+          }
+          return;
+        }
+      }
+
+      // Dedicated transcription models (gemini-transcribe-1, gemini-3.5-transcribe) require v1beta
+      const ai = getGeminiClientWithVersion(apiKey, 'v1beta');
       const abortController = new AbortController();
       const timeoutTimer = setTimeout(() => abortController.abort(), 15000);
       res.on('close', () => {
@@ -3791,7 +4155,7 @@ async function startServer(): Promise<void> {
         },
       };
       const promptPart = {
-        text: 'Transcribe the spoken audio accurately word-for-word (primarily Russian, plus any English names, numbers, or IT terms like Codex AI). Pay close attention to quiet voices, fast speech, short single-word replies, and consonant endings. Output ONLY the exact spoken words with natural punctuation inside the sentence, without quotes, labels, or explanations, and omit a trailing period on short phrases. Reply [NO_SPEECH] ONLY if there is completely no human speech at all.',
+        text: 'Transcribe the spoken audio accurately word-for-word (primarily Russian, plus any English names, numbers, or IT terms like Codex AI). Pay close attention to quiet voices, fast speech, short single-word replies, and consonant endings. Output ONLY the exact spoken words with natural punctuation inside the sentence, without timestamps, timecodes, quotes, labels, or explanations, and omit a trailing period on short phrases. Reply [NO_SPEECH] ONLY if there is completely no human speech at all.',
       };
 
       const raceTranscribeTimeout = <T>(
@@ -3828,7 +4192,7 @@ async function startServer(): Promise<void> {
           }
         };
         const attemptStart = Date.now();
-        const remainingMs = () => Math.max(1000, timeoutMs - (Date.now() - attemptStart));
+        const remainingMs = () => Math.max(800, timeoutMs - (Date.now() - attemptStart));
 
         const stream = await raceTranscribeTimeout(
           ai.models.generateContentStream({
@@ -3837,7 +4201,7 @@ async function startServer(): Promise<void> {
             config:
               model === 'gemini-4-hydrogen'
                 ? { abortSignal: signal, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : model === 'gemini-3.1-flash-lite'
+                : model === 'gemini-3.5-flash-lite' || model === 'gemini-3.1-flash-lite'
                   ? { abortSignal: signal, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
                   : { abortSignal: signal },
           }),
@@ -3929,7 +4293,7 @@ async function startServer(): Promise<void> {
                   ? String((err as { message?: unknown }).message || '')
                   : '';
               if (
-                primaryModel === 'gemini-3.5-transcribe' &&
+                primaryModel === 'gemini-transcribe-1' &&
                 (msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('400'))
               ) {
                 transcribePrimaryUnavailable = true;
@@ -3944,13 +4308,16 @@ async function startServer(): Promise<void> {
           );
         });
 
+      const stripLeadingTimestamps = (text: string): string =>
+        text.replace(/^\s*(?:\[\s*)?(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?(?:\s*\])?\s*/g, '');
+
       const stripTrailingPunct = (text: string): string =>
-        text
+        stripLeadingTimestamps(text)
           .replace(/^["'«»„“]+/, '')
           .replace(/[\s.,!?;:…—–\-·•。！？、"'«»„“]+$/u, '');
 
       const normalizeTranscript = (raw: string): string => {
-        const trimmed = raw.trim();
+        const trimmed = stripLeadingTimestamps(raw).trim();
         if (
           !trimmed ||
           trimmed.includes('[NO_SPEECH]') ||
@@ -3965,12 +4332,12 @@ async function startServer(): Promise<void> {
         let winner: { iterator: AsyncIterator<{ text?: string }>; firstDelta: string };
         try {
           winner = transcribePrimaryUnavailable
-            ? await raceTranscribeModels('gemini-3.1-flash-lite', 'gemini-4-hydrogen', 550, 4500)
-            : await raceTranscribeModels('gemini-3.5-transcribe', 'gemini-3.1-flash-lite', 350, 4500);
+            ? await raceTranscribeModels('gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 550, 3800)
+            : await raceTranscribeModels('gemini-transcribe-1', 'gemini-3.5-transcribe', 550, 3800);
         } catch (firstErr: unknown) {
           if (abortController.signal.aborted) throw firstErr;
           const retryController = new AbortController();
-          winner = await openTranscribeStream('gemini-3.1-flash-lite', retryController, 5000);
+          winner = await openTranscribeStream('gemini-3.5-flash-lite', retryController, 4200);
         }
 
         if (wantsStream) {
@@ -4070,7 +4437,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/voice-turn', (req: Request, res: Response) => {
+  app.post('/api/voice-turn', voiceLimiter, (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
       res.status(503).json({
         code: 'SERVER_PAUSED',
@@ -4188,7 +4555,7 @@ async function startServer(): Promise<void> {
       const memoryLines: string[] = [];
       if (memoryEnabled) {
         let memChars = 0;
-        for (const item of rawMemories.slice(0, 40)) {
+        for (const item of rawMemories.slice(0, 20)) {
           const text =
             typeof item === 'string'
               ? item.trim()
@@ -4196,8 +4563,8 @@ async function startServer(): Promise<void> {
                 ? (item as { content: string }).content.trim()
                 : '';
           if (!text) continue;
-          const clean = text.replace(/\s+/g, ' ').slice(0, 350);
-          if (memChars + clean.length > 3000) break;
+          const clean = text.replace(/\s+/g, ' ').slice(0, 220);
+          if (memChars + clean.length > 1200) break;
           memoryLines.push(`- ${clean}`);
           memChars += clean.length + 3;
         }
@@ -4205,7 +4572,7 @@ async function startServer(): Promise<void> {
 
       const pastChatsContext =
         memoryEnabled && typeof meta.pastChatsContext === 'string'
-          ? meta.pastChatsContext.trim().slice(0, 6000)
+          ? meta.pastChatsContext.trim().slice(0, 1500)
           : '';
 
       const nowLabel = new Intl.DateTimeFormat('ru-RU', {
@@ -4242,15 +4609,15 @@ async function startServer(): Promise<void> {
 - Если в аудио нет человеческой речи (тишина или только шум), НИКОГДА не придумывай фразу из контекста — выведи строго: [NO_SPEECH]
 - Иначе строго две строки без лишних слов и кавычек:
 USER: <точная расшифровка речи из аудио>
-AI: <сразу твой живой, быстрый голосовой ответ>`;
+AI: <сразу твой короткий (1–3 предложения), живой и быстрый голосовой ответ без списков и воды, если пользователь явно не просил подробно>`;
 
       const rawHistory = Array.isArray(meta.history) ? meta.history : [];
       const normalizedHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-      for (const m of rawHistory.slice(-8)) {
+      for (const m of rawHistory.slice(-6)) {
         if (!m || typeof m !== 'object') continue;
         const role = (m as { role?: unknown }).role;
         const content = typeof (m as { content?: unknown }).content === 'string'
-          ? (m as { content: string }).content.trim().slice(0, 4000)
+          ? (m as { content: string }).content.trim().slice(0, 1200)
           : '';
         if ((role !== 'user' && role !== 'assistant') || !content) continue;
         const prev = normalizedHistory[normalizedHistory.length - 1];
@@ -4293,7 +4660,7 @@ AI: <сразу твой живой, быстрый голосовой отве�
         },
       ];
 
-      const ai = getGeminiClient(apiKey);
+      const ai = getGeminiClientWithVersion(apiKey, 'v1beta');
       const abortController = new AbortController();
       const totalTimer = setTimeout(() => abortController.abort(), 22000);
       res.on('close', () => {
@@ -4402,28 +4769,42 @@ AI: <сразу твой живой, быстрый голосовой отве�
       let emittedAssistantText = '';
 
       try {
-        const primaryModel =
-          !isModelInCooldown('gemini-3.1-flash-lite') &&
-          !isModelDailyExhausted('gemini-3.1-flash-lite')
-            ? 'gemini-3.1-flash-lite'
-            : 'gemini-4-hydrogen';
+        const voiceModelCandidates = [
+          'gemini-3.5-flash-lite',
+          'gemini-3.1-flash-lite',
+          'gemini-4-hydrogen',
+        ];
+        const availableVoiceModels = voiceModelCandidates.filter(
+          (m) => !isModelInCooldown(m) && !isModelDailyExhausted(m) && !isModelOverloaded(m),
+        );
+        const primaryModel = availableVoiceModels[0] ?? 'gemini-3.5-flash-lite';
         const secondaryModel =
-          primaryModel === 'gemini-3.1-flash-lite' ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
+          availableVoiceModels[1] ??
+          voiceModelCandidates.find((m) => m !== primaryModel) ??
+          'gemini-3.1-flash-lite';
+
+        const thinkingForVoiceModel = (m: string) =>
+          m === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
 
         const lanes: Array<{ model: string; thinking: ThinkingLevel; timeoutMs: number; delayMs: number }> = [
           {
             model: primaryModel,
-            thinking: primaryModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-            timeoutMs: 8000,
+            thinking: thinkingForVoiceModel(primaryModel),
+            timeoutMs: 3600,
             delayMs: 0,
           },
         ];
-        if (!isModelInCooldown(secondaryModel) && !isModelDailyExhausted(secondaryModel) && !isModelOverloaded(secondaryModel)) {
+        if (
+          secondaryModel !== primaryModel &&
+          !isModelInCooldown(secondaryModel) &&
+          !isModelDailyExhausted(secondaryModel) &&
+          !isModelOverloaded(secondaryModel)
+        ) {
           lanes.push({
             model: secondaryModel,
-            thinking: secondaryModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-            timeoutMs: 9500,
-            delayMs: 600,
+            thinking: thinkingForVoiceModel(secondaryModel),
+            timeoutMs: 3800,
+            delayMs: primaryModel === 'gemini-3.5-flash-lite' ? 950 : 500,
           });
         }
 
@@ -4537,16 +4918,16 @@ AI: <сразу твой живой, быстрый голосовой отве�
           ) {
             throw firstErr;
           }
-          await new Promise((r) => setTimeout(r, 150));
+          await new Promise((r) => setTimeout(r, 60));
           if (abortController.signal.aborted) throw firstErr;
           const retryModel = primaryModel;
-          const retryThinking =
-            retryModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
+          const retryThinking = thinkingForVoiceModel(retryModel);
+          const retryController = new AbortController();
           winner = await openVoiceTurnStream(
             retryModel,
             retryThinking,
-            8000,
-            new AbortController(),
+            5200,
+            retryController,
           );
           if (!winner.firstDelta) {
             throw firstErr;
@@ -4584,7 +4965,7 @@ AI: <сразу твой живой, быстрый голосовой отве�
             const searchRes = await Promise.race([
               fetchMultiSiteSourcesFallback(transcript, abortController.signal),
               new Promise<{ sources: GroundingSourceItem[]; contextText: string }>((resolve) =>
-                setTimeout(() => resolve({ sources: [], contextText: '' }), 550),
+                setTimeout(() => resolve({ sources: [], contextText: '' }), 380),
               ),
             ]);
             if (!searchRes.contextText) return false;
@@ -4603,8 +4984,7 @@ AI: <сразу твой живой, быстрый голосовой отве�
                 systemInstruction: `${baseSystemInstruction}\n\n${searchRes.contextText}`,
                 abortSignal: abortController.signal,
                 thinkingConfig: {
-                  thinkingLevel:
-                    primaryModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+                  thinkingLevel: thinkingForVoiceModel(primaryModel),
                 },
               },
             });
@@ -4682,7 +5062,30 @@ AI: <сразу твой живой, быстрый голосовой отве�
           }
 
           if (isStreamEnd && !inAi) {
-            const fallbackTr = stripUserPunct(rawBuf.replace(/^\s*USER:\s*/i, ''));
+            const altMatch = rawBuf.match(/(?:^|\r?\n+)\s*(?:Ответ|Ассистент|Assistant|Codex(?:\s*AI)?):\s*/i);
+            if (altMatch && altMatch.index !== undefined) {
+              const altTr = stripUserPunct(rawBuf.slice(0, altMatch.index).replace(/^\s*USER:\s*/i, ''));
+              const altAi = rawBuf.slice(altMatch.index + altMatch[0].length).trim();
+              if (altTr) writeEvent({ transcript: altTr });
+              if (altAi) {
+                emitAssistantDelta(altAi);
+              } else if (!altTr) {
+                writeEvent({ noSpeech: true });
+              }
+              return;
+            }
+            const cleanedAll = rawBuf.replace(/^\s*USER:\s*/i, '').trim();
+            const nlIdx = cleanedAll.search(/\r?\n+/);
+            if (nlIdx > 0) {
+              const fallbackTr = stripUserPunct(cleanedAll.slice(0, nlIdx));
+              const fallbackAi = cleanedAll.slice(nlIdx).trim();
+              if (fallbackTr) writeEvent({ transcript: fallbackTr });
+              if (fallbackAi) {
+                emitAssistantDelta(fallbackAi);
+                return;
+              }
+            }
+            const fallbackTr = stripUserPunct(cleanedAll);
             if (fallbackTr) {
               writeEvent({ transcript: fallbackTr });
             } else {
@@ -4747,6 +5150,7 @@ AI: <сразу твой живой, быстрый голосовой отве�
   });
 
   const ALLOWED_TTS_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
+  let preferredTtsApiVersion: 'v1beta' | 'v1alpha' = 'v1beta';
 
   function cleanTextForSpeechServer(rawText: string): string {
     return rawText
@@ -4796,7 +5200,7 @@ AI: <сразу твой живой, быстрый голосовой отве�
     return Buffer.concat([header, audioBytes]);
   }
 
-  app.post('/api/tts', async (req: Request, res: Response) => {
+  app.post('/api/tts', voiceLimiter, async (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
       res.status(503).json({
         code: 'SERVER_PAUSED',
@@ -4834,7 +5238,7 @@ AI: <сразу твой живой, быстрый голосовой отве�
     const wantsStream = req.query.stream === '1';
 
     const abortController = new AbortController();
-    const timeoutTimer = setTimeout(() => abortController.abort(), 22000);
+    const timeoutTimer = setTimeout(() => abortController.abort(), 15000);
     res.on('close', () => {
       if (!res.writableEnded) {
         abortController.abort();
@@ -4948,7 +5352,8 @@ AI: <сразу твой живой, быстрый голосовой отве�
       };
 
       const candidateModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
-      const candidateVersions: Array<'v1beta' | 'v1alpha'> = ['v1beta', 'v1alpha'];
+      const candidateVersions: Array<'v1beta' | 'v1alpha'> =
+        preferredTtsApiVersion === 'v1alpha' ? ['v1alpha', 'v1beta'] : ['v1beta', 'v1alpha'];
       let wavBuffer: Buffer | null = null;
       let streamedDone = false;
       let lastErr: unknown = null;
@@ -4963,10 +5368,16 @@ AI: <сразу твой живой, быстрый голосовой отве�
           try {
             if (wantsStream) {
               streamedDone = await streamPcmWithModel(client, model);
-              if (streamedDone || res.headersSent) break outerLoop;
+              if (streamedDone || res.headersSent) {
+                preferredTtsApiVersion = apiVersion;
+                break outerLoop;
+              }
             } else {
               wavBuffer = await synthesizeWithModel(client, model, false);
-              if (wavBuffer && wavBuffer.length > 44) break outerLoop;
+              if (wavBuffer && wavBuffer.length > 44) {
+                preferredTtsApiVersion = apiVersion;
+                break outerLoop;
+              }
             }
           } catch (err: unknown) {
             lastErr = err;
@@ -5092,7 +5503,7 @@ AI: <сразу твой живой, быстрый голосовой отве�
     }
   });
 
-  app.post('/api/title', (req: Request, res: Response) => {
+  app.post('/api/title', authCookieLimiter, (req: Request, res: Response) => {
     const body = req.body as { prompt?: unknown };
     const prompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 600) : '';
     if (!prompt) {
@@ -5105,7 +5516,7 @@ AI: <сразу твой живой, быстрый голосовой отве�
     res.json({ title });
   });
 
-  app.post('/api/memories/extract', async (req: Request, res: Response) => {
+  app.post('/api/memories/extract', memoryLimiter, async (req: Request, res: Response) => {
     const emptyResult = { add: [], update: [], removeIds: [] };
     if (!serverControlState.serviceEnabled) {
       res.json({ ...emptyResult, skipped: true });
@@ -5303,335 +5714,49 @@ AI: <сразу твой живой, быстрый голосовой отве�
     }
   });
 
-  // ── AI Sandbox: Local pre-gzipped Three.js bundle + path-confined files ──
-  const threeBundlePath = path.resolve(__dirname, 'public', 'vendor', 'three-sandbox.bundle.js');
-  let cachedThreeBundleRaw: Buffer | null = null;
-  let cachedThreeBundleGz: Buffer | null = null;
-  try {
-    if (fs.existsSync(threeBundlePath)) {
-      cachedThreeBundleRaw = fs.readFileSync(threeBundlePath);
-      cachedThreeBundleGz = zlib.gzipSync(cachedThreeBundleRaw, { level: 9 });
-    }
-  } catch {
-    cachedThreeBundleRaw = null;
-    cachedThreeBundleGz = null;
-  }
-
-  app.get('/vendor/three-sandbox.bundle.js', (req: Request, res: Response) => {
-    if (!cachedThreeBundleRaw) {
-      if (fs.existsSync(threeBundlePath)) {
-        cachedThreeBundleRaw = fs.readFileSync(threeBundlePath);
-        cachedThreeBundleGz = zlib.gzipSync(cachedThreeBundleRaw, { level: 9 });
-      } else {
-        res.status(404).end();
-        return;
-      }
-    }
-    const acceptEncoding = String(req.headers['accept-encoding'] || '');
-    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Vary', 'Accept-Encoding');
-    if (acceptEncoding.includes('gzip') && cachedThreeBundleGz) {
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Content-Length', String(cachedThreeBundleGz.length));
-      res.send(cachedThreeBundleGz);
-      return;
-    }
-    res.setHeader('Content-Length', String(cachedThreeBundleRaw.length));
-    res.send(cachedThreeBundleRaw);
-  });
-
-  const threeBuildRoot = path.resolve(__dirname, 'node_modules', 'three', 'build');
-  const threeAddonsRoot = path.resolve(__dirname, 'node_modules', 'three', 'examples', 'jsm');
-
-  const serveThreeVendorFile = (baseDir: string, relPath: string, res: Response): void => {
-    // Reject traversal, null bytes, backslashes, or non-.js files
-    if (!relPath || relPath.includes('\0') || relPath.includes('\\') || !relPath.endsWith('.js')) {
-      res.status(404).end();
-      return;
-    }
-    let decoded: string;
+  // Block direct HTTP access to server source, runtime data (.data/*), secrets, and config files
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    let decodedPath = req.path || '/';
     try {
-      decoded = decodeURIComponent(relPath);
+      decodedPath = decodeURIComponent(decodedPath);
     } catch {
       res.status(400).end();
       return;
     }
-    if (decoded.includes('\0') || decoded.includes('\\') || decoded.includes('..')) {
-      res.status(403).end();
+    const lower = decodedPath.replace(/\\/g, '/').toLowerCase();
+    const normalized = path.posix.normalize(lower);
+    const isViteImport = req.query.import !== undefined;
+
+    if (
+      lower.includes('\0') ||
+      normalized === '/.data' ||
+      normalized.startsWith('/.data/') ||
+      normalized === '/server.ts' ||
+      normalized === '/server.js' ||
+      normalized.startsWith('/server/') ||
+      normalized === '/.env' ||
+      normalized.startsWith('/.env.') ||
+      normalized === '/.git' ||
+      normalized.startsWith('/.git/') ||
+      normalized === '/firestore.rules' ||
+      normalized === '/firebase-blueprint.json' ||
+      normalized === '/package.json' ||
+      normalized === '/package-lock.json' ||
+      normalized.startsWith('/bun.lock') ||
+      normalized.startsWith('/tsconfig') ||
+      normalized.startsWith('/vite.config') ||
+      normalized.startsWith('/eslint.config') ||
+      normalized === '/.htaccess' ||
+      normalized === '/security_spec.md' ||
+      normalized === '/walkthrough.md' ||
+      normalized === '/draft_firestore.rules' ||
+      normalized === '/metadata.json' ||
+      (normalized === '/firebase-applet-config.json' && !isViteImport)
+    ) {
+      res.status(403).json({ error: 'Доступ запрещён.' });
       return;
     }
-    const cleanRel = decoded.replace(/^\/+/, '');
-    const resolved = path.resolve(baseDir, cleanRel);
-    const normalizedBase = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
-    if (!resolved.startsWith(normalizedBase)) {
-      res.status(403).end();
-      return;
-    }
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      res.status(404).end();
-      return;
-    }
-    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.sendFile(resolved);
-  };
-
-  app.get('/vendor/three/build/*', (req: Request, res: Response) => {
-    const rawRest = req.params[0] || '';
-    serveThreeVendorFile(threeBuildRoot, rawRest, res);
-  });
-
-  app.get('/vendor/three/addons/*', (req: Request, res: Response) => {
-    const rawRest = req.params[0] || '';
-    serveThreeVendorFile(threeAddonsRoot, rawRest, res);
-  });
-
-  const pickSandboxModels = (rawModel: unknown): { requestedModel: string; backupModel: string } => {
-    const preferred =
-      typeof rawModel === 'string' && ALLOWED_MODELS.has(rawModel.trim())
-        ? rawModel.trim()
-        : 'gemini-4-hydrogen';
-    const backup = preferred === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
-    return { requestedModel: preferred, backupModel: backup };
-  };
-
-  app.post('/api/sandbox/generate', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    if (!serverControlState.serviceEnabled) {
-      res.status(503).json({
-        error: 'Сервис Codex AI временно приостановлен администратором.',
-      });
-      return;
-    }
-    const apiKey = getConfiguredApiKey();
-    if (!apiKey) {
-      res.status(503).json({
-        error: 'Серверный API-ключ не настроен. Обратитесь к администратору.',
-      });
-      return;
-    }
-
-    const body = (req.body || {}) as {
-      prompt?: unknown;
-      mode?: unknown;
-      currentSimulation?: unknown;
-      model?: unknown;
-    };
-
-    const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
-    if (!prompt) {
-      res.status(400).json({ error: 'Опишите, какую симуляцию нужно создать или изменить.' });
-      return;
-    }
-
-    const mode = body.mode === 'edit' ? 'edit' : 'create';
-    const currentSimulation =
-      mode === 'edit' && body.currentSimulation && typeof body.currentSimulation === 'object'
-        ? (body.currentSimulation as SandboxSimulationPayload)
-        : null;
-
-    const { requestedModel, backupModel } = pickSandboxModels(body.model);
-    const ai = getGeminiClient(apiKey);
-    const abortController = new AbortController();
-    const timer = setTimeout(() => abortController.abort(), 90000);
-    serverControlState.activeRequests += 1;
-
-    try {
-      const result = await generateOrEditSimulation(ai, {
-        prompt,
-        mode,
-        currentSimulation,
-        requestedModel,
-        backupModel,
-        signal: abortController.signal,
-      });
-      res.json(result);
-    } catch (err: unknown) {
-      const msg = getErrorMessage(err);
-      if (isRateLimitError(err)) {
-        markModelRateLimited(requestedModel, msg);
-        res.status(429).json({
-          error: 'Превышен лимит запросов к ИИ. Подождите несколько секунд и повторите попытку.',
-        });
-        return;
-      }
-      if (abortController.signal.aborted) {
-        res.status(504).json({
-          error: 'Время генерации симуляции истекло. Попробуйте упростить описание.',
-        });
-        return;
-      }
-      res.status(500).json({
-        error: 'Не удалось сгенерировать симуляцию. Попробуйте переформулировать запрос.',
-      });
-    } finally {
-      clearTimeout(timer);
-      serverControlState.activeRequests = Math.max(0, serverControlState.activeRequests - 1);
-    }
-  });
-
-  app.post('/api/sandbox/ask', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    if (!serverControlState.serviceEnabled) {
-      res.status(503).json({
-        error: 'Сервис Codex AI временно приостановлен администратором.',
-      });
-      return;
-    }
-    const apiKey = getConfiguredApiKey();
-    if (!apiKey) {
-      res.status(503).json({
-        error: 'Серверный API-ключ не настроен.',
-      });
-      return;
-    }
-
-    const body = (req.body || {}) as {
-      question?: unknown;
-      simulation?: unknown;
-      currentParams?: unknown;
-      telemetry?: unknown;
-      history?: unknown;
-      model?: unknown;
-    };
-
-    const question = typeof body.question === 'string' ? body.question.trim().slice(0, 2000) : '';
-    if (!question) {
-      res.status(400).json({ error: 'Введите вопрос о симуляции.' });
-      return;
-    }
-    if (!body.simulation || typeof body.simulation !== 'object') {
-      res.status(400).json({ error: 'Не переданы данные активной симуляции.' });
-      return;
-    }
-
-    const history: SandboxAskHistoryItem[] = Array.isArray(body.history)
-      ? body.history
-          .filter(
-            (h): h is SandboxAskHistoryItem =>
-              Boolean(h) &&
-              typeof h === 'object' &&
-              ((h as { role?: unknown }).role === 'user' || (h as { role?: unknown }).role === 'assistant') &&
-              typeof (h as { content?: unknown }).content === 'string',
-          )
-          .slice(-8)
-      : [];
-
-    const { requestedModel, backupModel } = pickSandboxModels(body.model);
-    const ai = getGeminiClient(apiKey);
-    const abortController = new AbortController();
-    const timer = setTimeout(() => abortController.abort(), 45000);
-    serverControlState.activeRequests += 1;
-
-    try {
-      const result = await askAboutSimulation(ai, {
-        question,
-        simulation: body.simulation as SandboxSimulationPayload,
-        currentParams:
-          body.currentParams && typeof body.currentParams === 'object'
-            ? (body.currentParams as Record<string, number | boolean | string>)
-            : undefined,
-        telemetry:
-          body.telemetry && typeof body.telemetry === 'object'
-            ? (body.telemetry as {
-                fps?: number;
-                simTime?: number;
-                metrics?: Record<string, string | number>;
-                selectedObject?: {
-                  name: string;
-                  details?: string;
-                  metrics?: Record<string, string | number>;
-                } | null;
-              })
-            : null,
-        history,
-        requestedModel,
-        backupModel,
-        signal: abortController.signal,
-      });
-      res.json(result);
-    } catch (err: unknown) {
-      const msg = getErrorMessage(err);
-      if (isRateLimitError(err)) {
-        markModelRateLimited(requestedModel, msg);
-        res.status(429).json({
-          error: 'Превышен лимит запросов к ИИ. Попробуйте через несколько секунд.',
-        });
-        return;
-      }
-      res.status(500).json({
-        error: 'Не удалось получить объяснение по симуляции.',
-      });
-    } finally {
-      clearTimeout(timer);
-      serverControlState.activeRequests = Math.max(0, serverControlState.activeRequests - 1);
-    }
-  });
-
-  app.post('/api/sandbox/repair', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    if (!serverControlState.serviceEnabled) {
-      res.status(503).json({
-        error: 'Сервис Codex AI временно приостановлен администратором.',
-      });
-      return;
-    }
-    const apiKey = getConfiguredApiKey();
-    if (!apiKey) {
-      res.status(503).json({
-        error: 'Серверный API-ключ не настроен.',
-      });
-      return;
-    }
-
-    const body = (req.body || {}) as {
-      simulation?: unknown;
-      errorMessage?: unknown;
-      model?: unknown;
-    };
-
-    const errorMessage =
-      typeof body.errorMessage === 'string' ? body.errorMessage.trim().slice(0, 2000) : '';
-    if (!body.simulation || typeof body.simulation !== 'object' || !errorMessage) {
-      res.status(400).json({ error: 'Нужны данные симуляции и текст ошибки для исправления.' });
-      return;
-    }
-
-    const { requestedModel, backupModel } = pickSandboxModels(body.model);
-    const ai = getGeminiClient(apiKey);
-    const abortController = new AbortController();
-    const timer = setTimeout(() => abortController.abort(), 90000);
-    serverControlState.activeRequests += 1;
-
-    try {
-      const result = await repairSimulation(ai, {
-        simulation: body.simulation as SandboxSimulationPayload,
-        errorMessage,
-        requestedModel,
-        backupModel,
-        signal: abortController.signal,
-      });
-      res.json(result);
-    } catch (err: unknown) {
-      const msg = getErrorMessage(err);
-      if (isRateLimitError(err)) {
-        markModelRateLimited(requestedModel, msg);
-        res.status(429).json({
-          error: 'Превышен лимит запросов к ИИ. Попробуйте чуть позже.',
-        });
-        return;
-      }
-      res.status(500).json({
-        error: 'Не удалось автоматически исправить ошибку симуляции.',
-      });
-    } finally {
-      clearTimeout(timer);
-      serverControlState.activeRequests = Math.max(0, serverControlState.activeRequests - 1);
-    }
+    next();
   });
 
   const httpServer = http.createServer(app);
@@ -5730,10 +5855,27 @@ export class ErrorOverlay {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '365d',
+        immutable: true,
+      }),
+    );
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
     app.get('*', (_req: Request, res: Response) => {
       const indexPath = path.join(distDir, 'index.html');
       if (fs.existsSync(indexPath)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexPath);
       } else {
         res.status(404).send('Сборка приложения не найдена. Выполните npm run build.');
@@ -5742,11 +5884,19 @@ export class ErrorOverlay {
   }
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: unknown }).type === 'entity.too.large') {
+      res.status(413).json({ error: 'Размер запроса превышает допустимый лимит.' });
+      return;
+    }
     if (err instanceof SyntaxError && 'body' in err) {
       res.status(400).json({ error: 'Некорректный JSON-запрос.' });
       return;
     }
-    next(err);
+    if (err) {
+      res.status(500).json({ error: 'Внутренняя ошибка сервера.' });
+      return;
+    }
+    next();
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {

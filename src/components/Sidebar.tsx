@@ -1,10 +1,9 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
   Cloud,
   Download,
-  FlaskConical,
   LogIn,
   LogOut,
   MessageSquare,
@@ -40,8 +39,6 @@ interface SidebarProps {
   onDeleteConversation: (id: string) => void;
   onExportActive: () => void;
   onOpenSettings: () => void;
-  activeSection?: 'chat' | 'sandbox';
-  onOpenSandbox?: () => void;
 }
 
 interface DateGroup {
@@ -81,7 +78,7 @@ function groupConversationsByDate(list: Conversation[]): DateGroup[] {
   return groups;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   conversations,
   activeId,
   isOpenDesktop,
@@ -101,8 +98,6 @@ export function Sidebar({
   onDeleteConversation,
   onExportActive,
   onOpenSettings,
-  activeSection = 'chat',
-  onOpenSandbox,
 }: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -187,7 +182,7 @@ export function Sidebar({
             onNewChat();
             onCloseMobile();
           }}
-          className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] px-3.5 text-sm font-medium text-[var(--cx-text)] transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:bg-[var(--cx-accent-soft-hover)] active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] whitespace-nowrap"
+          className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] px-3.5 text-sm font-medium text-[var(--cx-text)] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[var(--cx-accent-soft-hover)] active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] whitespace-nowrap"
         >
           <span className="flex items-center gap-2.5">
             <Plus className="h-4 w-4 text-[var(--cx-accent-text)] shrink-0" />
@@ -195,27 +190,6 @@ export function Sidebar({
           </span>
           <span className="hidden sm:inline font-mono text-[11px] text-[var(--cx-text-muted)]">⌘K</span>
         </button>
-
-        {onOpenSandbox && (
-          <button
-            type="button"
-            onClick={() => {
-              onOpenSandbox();
-              onCloseMobile();
-            }}
-            className={`flex min-h-[42px] w-full items-center justify-between rounded-xl border px-3.5 text-sm font-medium transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] whitespace-nowrap ${
-              activeSection === 'sandbox'
-                ? 'border-[var(--cx-accent-border)] bg-[var(--cx-active)] text-[var(--cx-text)]'
-                : 'border-[var(--cx-border)] bg-[var(--cx-surface)] text-[var(--cx-text-body)] hover:border-[var(--cx-accent-border)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)]'
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <FlaskConical className="h-4 w-4 text-[var(--cx-accent-text)] shrink-0" />
-              <span>AI Sandbox</span>
-            </span>
-            <span className="text-[11px] font-mono text-[var(--cx-text-dim)]">3D</span>
-          </button>
-        )}
 
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--cx-text-dim)]" />
@@ -232,7 +206,7 @@ export function Sidebar({
 
       {/* Список чатов */}
       <nav
-        className="flex-1 overflow-y-auto px-2 py-2 space-y-4"
+        className="flex-1 overflow-y-auto cx-scroll-area px-2 py-2 space-y-4"
         aria-label="История чатов"
       >
         {grouped.length === 0 ? (
@@ -433,14 +407,14 @@ export function Sidebar({
   return (
     <>
       <aside
-        className={`hidden md:block shrink-0 transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] overflow-hidden ${
+        className={`hidden md:block shrink-0 will-change-[width] transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] overflow-hidden ${
           isOpenDesktop ? 'w-[272px]' : 'w-0'
         }`}
         aria-label="Боковая панель"
       >
         <div
-          className={`h-full w-[272px] transition-[opacity,transform] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-            isOpenDesktop ? 'opacity-100 translate-x-0' : 'opacity-0 -translate-x-3 pointer-events-none'
+          className={`h-full w-[272px] will-change-[transform,opacity] transition-[opacity,transform] duration-260 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            isOpenDesktop ? 'opacity-100 translate-x-0' : 'opacity-0 -translate-x-4 pointer-events-none'
           }`}
         >
           {sidebarContent}
@@ -454,8 +428,8 @@ export function Sidebar({
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-              className="fixed inset-0 bg-black/65 backdrop-blur-sm"
+              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+              className="fixed inset-0 bg-black/65"
               onClick={onCloseMobile}
               aria-hidden="true"
             />
@@ -463,8 +437,8 @@ export function Sidebar({
               initial={{ x: '-100%' }}
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
-              transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-              className="relative z-10 h-full w-[84vw] max-w-[310px] shadow-2xl"
+              transition={{ type: 'spring', stiffness: 420, damping: 38, mass: 0.85 }}
+              className="relative z-10 h-full w-[84vw] max-w-[310px] shadow-2xl will-change-transform"
             >
               {sidebarContent}
             </motion.div>
@@ -473,4 +447,4 @@ export function Sidebar({
       </AnimatePresence>
     </>
   );
-}
+});

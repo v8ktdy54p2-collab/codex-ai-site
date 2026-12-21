@@ -390,6 +390,17 @@ export async function backupFirebaseAuthSessionToIndexedDb(
 
   // 3. Сохраняем в зашифрованную HttpOnly cookie на сервере (переживает очистку localStorage/IndexedDB)
   const primary = entries[0];
+  let bearerToken: string | null = null;
+  try {
+    const parsedPrimary = JSON.parse(primary.value) as {
+      stsTokenManager?: { accessToken?: unknown };
+    };
+    if (typeof parsedPrimary?.stsTokenManager?.accessToken === 'string' && parsedPrimary.stsTokenManager.accessToken) {
+      bearerToken = parsedPrimary.stsTokenManager.accessToken;
+    }
+  } catch {
+    // ignore invalid JSON
+  }
   const digest = `${primary.key}:${primary.value}`;
   const saveCookie =
     digest === lastSyncedCookieDigest
@@ -397,7 +408,10 @@ export async function backupFirebaseAuthSessionToIndexedDb(
       : fetch('/api/auth/session', {
           method: 'POST',
           credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+          },
           body: JSON.stringify(primary),
         })
           .then((res) => {
@@ -925,49 +939,4 @@ export async function loadConsentStatePersistent(
   }
 
   return merged;
-}
-
-const IDB_SANDBOXES_KEY = 'sandboxes_v1';
-
-export async function saveSandboxesToIndexedDb(
-  sandboxes: import('../types/sandbox').SandboxSimulation[],
-): Promise<void> {
-  const db = await openDb();
-  if (!db) return;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).put(sandboxes.slice(0, 30), IDB_SANDBOXES_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    } catch {
-      cachedDbPromise = null;
-      resolve();
-    }
-  });
-}
-
-export async function loadSandboxesFromIndexedDb(): Promise<
-  import('../types/sandbox').SandboxSimulation[] | null
-> {
-  const db = await openDb();
-  if (!db) return null;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const req = tx.objectStore(IDB_STORE).get(IDB_SANDBOXES_KEY);
-      req.onsuccess = () => {
-        resolve(
-          Array.isArray(req.result)
-            ? (req.result as import('../types/sandbox').SandboxSimulation[])
-            : null,
-        );
-      };
-      req.onerror = () => resolve(null);
-    } catch {
-      cachedDbPromise = null;
-      resolve(null);
-    }
-  });
 }

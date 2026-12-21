@@ -6,14 +6,12 @@ import {
   ChevronDown,
   Cloud,
   ExternalLink,
-  FlaskConical,
   LogIn,
   Menu,
   PanelLeftOpen,
   SquarePen,
   X,
 } from 'lucide-react';
-import { AiSandboxView } from './components/AiSandboxView';
 import { ChatComposer } from './components/ChatComposer';
 import { ChatThread } from './components/ChatThread';
 import { ConsentModal, type ConsentStep } from './components/ConsentModal';
@@ -45,21 +43,18 @@ import {
   deleteConversationInCloud,
   deleteMemoryInCloud,
   deleteMessagesInCloud,
-  deleteSandboxInCloud,
   fetchConversationMessagesInCloud,
   onAuthStateChanged,
   refreshAndBackupAuthSession,
   renameConversationInCloud,
   sanitizeFirestoreId,
   saveAssistantMessageInCloud,
-  saveSandboxInCloud,
   saveUserSettingsInCloud,
   signInWithGoogleOnce,
   signOut,
   subscribeConversationMessages,
   subscribeUserConversations,
   subscribeUserMemories,
-  subscribeUserSandboxes,
   subscribeUserSettings,
   syncLocalConversationsToCloud,
   syncLocalMemoriesToCloud,
@@ -90,15 +85,12 @@ import {
   loadConsentStatePersistent,
   loadConversationsFromIndexedDb,
   loadMemoriesFromIndexedDb,
-  loadSandboxesFromIndexedDb,
   restoreFirebaseAuthSessionFromIndexedDb,
   saveActiveIdToIndexedDb,
   saveConsentStatePersistent,
   saveConversationsToIndexedDb,
   saveMemoriesToIndexedDb,
-  saveSandboxesToIndexedDb,
 } from './utils/localPersistence';
-import type { SandboxSimulation } from './types/sandbox';
 import type {
   ChatSettings,
   Conversation,
@@ -370,10 +362,6 @@ export default function App() {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [voiceModeOpen, setVoiceModeOpen] = useState(false);
-  const [activeSection, setActiveSection] = useState<'chat' | 'sandbox'>('chat');
-  const [sandboxes, setSandboxes] = useState<SandboxSimulation[]>([]);
-  const [activeSandboxId, setActiveSandboxId] = useState<string | null>(null);
-  const locallyDeletedSandboxIdsRef = useRef<Set<string>>(new Set());
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
 
   const initialSyncConsent = useMemo(() => loadConsentFromSyncStorage(), []);
@@ -625,6 +613,8 @@ export default function App() {
   const isStreamingRef = useRef<boolean>(false);
   const streamingAssistantIdRef = useRef<string | null>(null);
   const modelDropdownRef = useRef<HTMLDivElement | null>(null);
+  const modelPopoverRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuDraggedRef = useRef(false);
   const messageFilesRef = useRef<Map<string, File[]>>(new Map());
   const conversationsRef = useRef<Conversation[]>(conversations);
   const memoriesRef = useRef<MemoryItem[]>(memories);
@@ -1064,31 +1054,6 @@ export default function App() {
       () => {},
     );
 
-    const unsubSandboxes = subscribeUserSandboxes(
-      uid,
-      (cloudSandboxes) => {
-        setSandboxes((prev) => {
-          const filteredCloud = cloudSandboxes.filter(
-            (s) => !locallyDeletedSandboxIdsRef.current.has(s.id),
-          );
-          const cloudIds = new Set(filteredCloud.map((s) => s.id));
-          const merged = [...filteredCloud];
-          for (const local of prev) {
-            if (
-              !cloudIds.has(local.id) &&
-              !locallyDeletedSandboxIdsRef.current.has(local.id) &&
-              Date.now() - local.updatedAt < 120000
-            ) {
-              merged.push(local);
-            }
-          }
-          merged.sort((a, b) => b.updatedAt - a.updatedAt);
-          return merged;
-        });
-      },
-      () => {},
-    );
-
     const unsubSettings = subscribeUserSettings(
       uid,
       (cloudData) => {
@@ -1134,7 +1099,6 @@ export default function App() {
     return () => {
       unsubConvs();
       unsubMemories();
-      unsubSandboxes();
       unsubSettings();
     };
   }, [user, hydrateUnloadedCloudConversations, applyMergedConsent, pushConsentToCloudIfNeeded]);
@@ -1379,17 +1343,150 @@ export default function App() {
   }, [selectedModel]);
 
   useEffect(() => {
-    const handleOutsideClick = (e: MouseEvent) => {
+    if (!modelMenuOpen) return;
+
+    let startX = 0;
+    let startY = 0;
+    let startedOutside = false;
+    let moved = false;
+
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (modelDropdownRef.current?.contains(target)) {
+        startedOutside = false;
+        return;
+      }
+      startedOutside = true;
+      moved = false;
+      startX = e.clientX;
+      startY = e.clientY;
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (!startedOutside) return;
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) > 10) {
+        moved = true;
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      if (!startedOutside) return;
+      startedOutside = false;
+      const target = e.target as Node | null;
       if (
-        modelMenuOpen &&
+        !moved &&
+        target &&
         modelDropdownRef.current &&
-        !modelDropdownRef.current.contains(e.target as Node)
+        !modelDropdownRef.current.contains(target)
       ) {
         setModelMenuOpen(false);
       }
     };
-    document.addEventListener('mousedown', handleOutsideClick);
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setModelMenuOpen(false);
+      }
+    };
+
+    const handleClickCapture = (e: MouseEvent) => {
+      // Fallback for synthetic clicks without prior pointerup
+      const target = e.target as Node | null;
+      if (
+        target &&
+        modelDropdownRef.current &&
+        !modelDropdownRef.current.contains(target)
+      ) {
+        if (!moved) {
+          setModelMenuOpen(false);
+        }
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown, { passive: true });
+    document.addEventListener('pointermove', handlePointerMove, { passive: true });
+    document.addEventListener('pointerup', handlePointerUp, { passive: true });
+    document.addEventListener('click', handleClickCapture, { passive: true });
+    document.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('pointermove', handlePointerMove);
+      document.removeEventListener('pointerup', handlePointerUp);
+      document.removeEventListener('click', handleClickCapture);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [modelMenuOpen]);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const popover = modelPopoverRef.current;
+    if (!popover) return;
+
+    let touchStartY = 0;
+    let lastTouchY = 0;
+    let dragging = false;
+
+    const getChatScroller = () =>
+      document.querySelector('[data-chat-scroll="true"]') as HTMLElement | null;
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      touchStartY = e.touches[0].clientY;
+      lastTouchY = touchStartY;
+      dragging = false;
+      modelMenuDraggedRef.current = false;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const y = e.touches[0].clientY;
+      if (!dragging && Math.abs(y - touchStartY) > 8) {
+        dragging = true;
+        modelMenuDraggedRef.current = true;
+      }
+      if (dragging) {
+        const scroller = getChatScroller();
+        if (scroller) {
+          const deltaY = lastTouchY - y;
+          scroller.scrollTop += deltaY;
+          e.preventDefault();
+        }
+      }
+      lastTouchY = y;
+    };
+
+    const onTouchEnd = () => {
+      if (dragging) {
+        window.setTimeout(() => {
+          modelMenuDraggedRef.current = false;
+        }, 80);
+      }
+      dragging = false;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const scroller = getChatScroller();
+      if (scroller) {
+        scroller.scrollTop += e.deltaY;
+        e.preventDefault();
+      }
+    };
+
+    popover.addEventListener('touchstart', onTouchStart, { passive: true });
+    popover.addEventListener('touchmove', onTouchMove, { passive: false });
+    popover.addEventListener('touchend', onTouchEnd, { passive: true });
+    popover.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    popover.addEventListener('wheel', onWheel, { passive: false });
+
+    return () => {
+      popover.removeEventListener('touchstart', onTouchStart);
+      popover.removeEventListener('touchmove', onTouchMove);
+      popover.removeEventListener('touchend', onTouchEnd);
+      popover.removeEventListener('touchcancel', onTouchEnd);
+      popover.removeEventListener('wheel', onWheel);
+    };
   }, [modelMenuOpen]);
 
   const handleAddFiles = useCallback(
@@ -1570,13 +1667,13 @@ export default function App() {
       let rafId: number | null = null;
       let pendingPatch: Partial<Message> | null = null;
 
-      const applyAssistantPatch = (patch: Partial<Message>) => {
+      const applyAssistantPatch = (patch: Partial<Message>, bumpUpdatedAt = false) => {
         setConversations((prev) =>
           prev.map((conv) =>
             conv.id === conversationId
               ? {
                   ...conv,
-                  updatedAt: Date.now(),
+                  ...(bumpUpdatedAt ? { updatedAt: Date.now() } : null),
                   messages: conv.messages.map((m) =>
                     m.id === assistantMessageId ? { ...m, ...patch } : m,
                   ),
@@ -1599,7 +1696,7 @@ export default function App() {
           }
           const combined = pendingPatch ? { ...pendingPatch, ...patch } : patch;
           pendingPatch = null;
-          applyAssistantPatch(combined);
+          applyAssistantPatch(combined, true);
           return;
         }
 
@@ -1821,32 +1918,51 @@ export default function App() {
           }
 
           if (!accumulated.trim() && latestGeneratedFiles.length === 0 && !receivedError) {
-            updateAssistantMessage(
-              {
-                content: 'Не удалось получить текст ответа. Нажмите «Повторить».',
-                error: true,
-                fileStatus: undefined,
-              },
-              true,
-            );
+            throw new Error('EMPTY_SSE_STREAM');
           }
         };
 
         try {
           await runStreamAttempt();
         } catch (streamErr: unknown) {
-          // Если соединение сбросилось мобильным браузером или сетью ещё до первого токена, мягко повторяем один раз
+          // Если соединение сбросилось мобильным браузером, сетью или закрылось пустым до первого токена — мягко повторяем один раз
           if (
             !userAbortedRef.current &&
             !controller.signal.aborted &&
             accumulated.length === 0
           ) {
-            await new Promise((resolve) => setTimeout(resolve, 600));
+            await new Promise((resolve) => setTimeout(resolve, 500));
             if (controller.signal.aborted || userAbortedRef.current) {
               throw streamErr;
             }
-            await runStreamAttempt();
+            try {
+              await runStreamAttempt();
+            } catch (retryErr: unknown) {
+              if (retryErr instanceof Error && retryErr.message === 'EMPTY_SSE_STREAM') {
+                updateAssistantMessage(
+                  {
+                    content: 'Не удалось получить текст ответа. Нажмите «Повторить».',
+                    error: true,
+                    fileStatus: undefined,
+                  },
+                  true,
+                );
+                return;
+              }
+              throw retryErr;
+            }
           } else {
+            if (streamErr instanceof Error && streamErr.message === 'EMPTY_SSE_STREAM') {
+              updateAssistantMessage(
+                {
+                  content: 'Не удалось получить текст ответа. Нажмите «Повторить».',
+                  error: true,
+                  fileStatus: undefined,
+                },
+                true,
+              );
+              return;
+            }
             throw streamErr;
           }
         }
@@ -2599,7 +2715,12 @@ export default function App() {
             };
             if (parsed.modelUsed) {
               latestModelLabel =
-                GEMINI_MODELS.find((m) => m.id === parsed.modelUsed)?.name ?? parsed.modelUsed;
+                GEMINI_MODELS.find((m) => m.id === parsed.modelUsed)?.name ??
+                (parsed.modelUsed === 'gemini-3.5-flash-lite'
+                  ? 'Gemini 3.5 Flash Lite'
+                  : parsed.modelUsed === 'gemini-3.1-flash-lite'
+                    ? 'Gemini Flash Lite'
+                    : parsed.modelUsed);
               applyVoiceAssistantPatch({ model: latestModelLabel });
             }
             if (parsed.error) {
@@ -2800,9 +2921,10 @@ export default function App() {
             .filter((m) => m.content.length > 0)
         : [];
 
-      const pastChatsContext = isMemoryOn
-        ? buildPastChatsContext(conversationsRef.current, existingConv?.id ?? '', '')
-        : '';
+      const pastChatsContext =
+        isMemoryOn && conversationsRef.current.length > 1
+          ? buildPastChatsContext(conversationsRef.current, existingConv?.id ?? '', '').slice(0, 1500)
+          : '';
 
       const formData = new FormData();
       const bType = (audioBlob.type || '').toLowerCase();
@@ -3006,7 +3128,12 @@ export default function App() {
             };
             if (parsed.modelUsed) {
               latestModelLabel =
-                GEMINI_MODELS.find((m) => m.id === parsed.modelUsed)?.name ?? parsed.modelUsed;
+                GEMINI_MODELS.find((m) => m.id === parsed.modelUsed)?.name ??
+                (parsed.modelUsed === 'gemini-3.5-flash-lite'
+                  ? 'Gemini 3.5 Flash Lite'
+                  : parsed.modelUsed === 'gemini-3.1-flash-lite'
+                    ? 'Gemini Flash Lite'
+                    : parsed.modelUsed);
               applyAssistantPatch({ model: latestModelLabel });
             }
             if (parsed.noSpeech) {
@@ -3352,57 +3479,9 @@ export default function App() {
   }, [user]);
 
   const handleRequestEditFile = useCallback((file: GeneratedFileMetadata) => {
-    setActiveSection('chat');
     setComposerValue(`Измени файл «${file.filename}»: `);
     setComposerFocusSignal((n) => n + 1);
   }, []);
-
-  useEffect(() => {
-    let active = true;
-    void loadSandboxesFromIndexedDb().then((saved) => {
-      if (!active || !saved || saved.length === 0) return;
-      setSandboxes((prev) => {
-        if (prev.length > 0) return prev;
-        return saved;
-      });
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const handleSaveSandbox = useCallback(
-    (sim: SandboxSimulation) => {
-      setSandboxes((prev) => {
-        const filtered = prev.filter((s) => s.id !== sim.id);
-        const next = [sim, ...filtered].slice(0, 30);
-        void saveSandboxesToIndexedDb(next);
-        return next;
-      });
-      if (user) {
-        void saveSandboxInCloud(user.uid, sim).catch(() => {});
-      }
-    },
-    [user],
-  );
-
-  const handleDeleteSandbox = useCallback(
-    (sandboxId: string) => {
-      locallyDeletedSandboxIdsRef.current.add(sandboxId);
-      setSandboxes((prev) => {
-        const next = prev.filter((s) => s.id !== sandboxId);
-        void saveSandboxesToIndexedDb(next);
-        return next;
-      });
-      if (activeSandboxId === sandboxId) {
-        setActiveSandboxId(null);
-      }
-      if (user) {
-        void deleteSandboxInCloud(user.uid, sandboxId).catch(() => {});
-      }
-    },
-    [activeSandboxId, user],
-  );
 
   return (
     <MotionConfig reducedMotion="user">
@@ -3438,18 +3517,12 @@ export default function App() {
           userExplicitlyStartedNewChatRef.current = false;
           activeIdRef.current = id;
           setActiveId(id);
-          setActiveSection('chat');
         }}
-        onNewChat={() => {
-          setActiveSection('chat');
-          handleNewChat();
-        }}
+        onNewChat={handleNewChat}
         onRenameConversation={handleRenameConversation}
         onDeleteConversation={handleDeleteConversation}
         onExportActive={handleExportActive}
         onOpenSettings={() => setSettingsOpen(true)}
-        activeSection={activeSection}
-        onOpenSandbox={() => setActiveSection('sandbox')}
       />
 
       <main
@@ -3459,27 +3532,12 @@ export default function App() {
             : 'flex min-w-0 flex-1 flex-col bg-[var(--cx-bg)]'
         }
       >
-        {activeSection === 'sandbox' ? (
-          <AiSandboxView
-            simulations={sandboxes}
-            activeSimulationId={activeSandboxId}
-            onSelectSimulation={setActiveSandboxId}
-            onSaveSimulation={handleSaveSandbox}
-            onDeleteSimulation={handleDeleteSandbox}
-            onBackToChat={() => setActiveSection('chat')}
-            onOpenSidebarMobile={() => setSidebarMobileOpen(true)}
-            activeModelId={currentModelId}
-            activeModelName={currentModelOption.name}
-            geminiConfigured={geminiConfigured}
-            ensureUserConsent={() => ensureUserConsent()}
-          />
-        ) : (
-          <>
+        <div className="flex min-h-0 flex-1 flex-col">
         <header
           className={
             isStandaloneFullScreen
-              ? 'flex min-h-[calc(54px+env(safe-area-inset-top))] shrink-0 items-center justify-between gap-2 border-b border-[var(--cx-border)] bg-[var(--cx-header-bg)] pt-[max(0px,env(safe-area-inset-top))] pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] backdrop-blur-md sm:gap-3 sm:pl-[max(1rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))]'
-              : 'flex h-[54px] shrink-0 items-center justify-between gap-2 border-b border-[var(--cx-border)] bg-[var(--cx-header-bg)] px-2.5 backdrop-blur-md pt-safe sm:gap-3 sm:px-4'
+              ? 'relative z-30 flex min-h-[calc(54px+env(safe-area-inset-top))] shrink-0 items-center justify-between gap-2 border-b border-[var(--cx-border)] bg-[var(--cx-header-bg)] pt-[max(0px,env(safe-area-inset-top))] pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] backdrop-blur-md sm:gap-3 sm:pl-[max(1rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))]'
+              : 'relative z-30 flex h-[54px] shrink-0 items-center justify-between gap-2 border-b border-[var(--cx-border)] bg-[var(--cx-header-bg)] px-2.5 backdrop-blur-md pt-safe sm:gap-3 sm:px-4'
           }
         >
           <div className="flex min-w-0 flex-1 items-center gap-1 sm:gap-1.5">
@@ -3529,14 +3587,15 @@ export default function App() {
               <AnimatePresence>
                 {modelMenuOpen && (
                   <motion.div
+                    ref={modelPopoverRef}
                     key="model-menu-popover"
                     initial={{ opacity: 0, y: -6, scale: 0.97 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -6, scale: 0.97 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                    animate={{ opacity: 1, y: 0, scale: 1, pointerEvents: 'auto' }}
+                    exit={{ opacity: 0, y: -6, scale: 0.97, pointerEvents: 'none' }}
+                    transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
                     role="listbox"
                     aria-label="Выберите модель Google Gemini"
-                    className="absolute left-0 top-full z-40 mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] sm:w-80 origin-top-left rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-surface)] p-1.5 shadow-2xl"
+                    className="absolute left-0 top-full z-40 mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] sm:w-80 origin-top-left rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-surface)] p-1.5 shadow-2xl will-change-transform"
                   >
                     {GEMINI_MODELS.map((model) => {
                       const active = model.id === currentModelId;
@@ -3546,8 +3605,11 @@ export default function App() {
                           type="button"
                           role="option"
                           aria-selected={active}
-                          onClick={() => handleModelChange(model.id)}
-                          className={`flex w-full items-start justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[0.985] ${
+                          onClick={() => {
+                            if (modelMenuDraggedRef.current) return;
+                            handleModelChange(model.id);
+                          }}
+                          className={`flex w-full items-start justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.985] ${
                             active
                               ? 'bg-[var(--cx-active)] text-[var(--cx-text)]'
                               : 'text-[var(--cx-text-body)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)]'
@@ -3618,16 +3680,6 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setActiveSection('sandbox')}
-              className="hidden md:inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-card)] px-2.5 text-xs font-medium text-[var(--cx-text)] transition-colors hover:border-[var(--cx-accent-border)] hover:bg-[var(--cx-hover)] whitespace-nowrap"
-              title="Открыть AI Sandbox — интерактивные 3D-симуляции"
-            >
-              <FlaskConical className="h-3.5 w-3.5 text-[var(--cx-accent-text)]" />
-              <span>AI Sandbox</span>
-            </button>
-
-            <button
-              type="button"
               onClick={handleNewChat}
               className="inline-flex h-9 w-9 sm:w-auto sm:px-3 items-center justify-center gap-1.5 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-card)] text-[var(--cx-text)] transition-colors hover:border-[var(--cx-accent-border)] hover:bg-[var(--cx-hover)] focus-visible:outline-2 focus-visible:outline-[var(--cx-accent-raw)] whitespace-nowrap"
               aria-label="Начать новый чат"
@@ -3646,7 +3698,7 @@ export default function App() {
               initial={{ opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
               role="alert"
               className="flex items-center justify-between gap-2 border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-[var(--cx-text)]"
             >
@@ -3706,8 +3758,7 @@ export default function App() {
           onOpenConsentInfo={handleOpenConsentInfo}
           focusSignal={composerFocusSignal}
         />
-          </>
-        )}
+        </div>
       </main>
 
       <SettingsModal

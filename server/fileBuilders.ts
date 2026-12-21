@@ -2503,9 +2503,9 @@ async function buildOds(spec: SpreadsheetSpec): Promise<BuildFileResult> {
 
 // ---------- CSV BUILDER ----------
 function escapeCsvCell(raw: string): string {
-  // Neutralize spreadsheet formula execution for untrusted text starting with = + - @
+  // Neutralize spreadsheet formula execution for untrusted text starting with = + - @ | tab CR
   let s = String(raw ?? '');
-  if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) {
+  if (/^\s*[=+\-@|\t\r]/.test(s) && !/^\s*-?\d+(\.\d+)?$/.test(s)) {
     s = `'${s}`;
   }
   if (/[;"\r\n,]/.test(s)) {

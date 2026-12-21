@@ -122,7 +122,7 @@ export function extractSpeakableChunks(
     const endIdx = match.index + match[0].length;
     const candidateRaw = sliceForScan.slice(cursor, endIdx);
     const cleaned = cleanTextForSpeech(candidateRaw);
-    const minLen = consumedRawLen === 0 && chunks.length === 0 ? 6 : 14;
+    const minLen = consumedRawLen === 0 && chunks.length === 0 ? 4 : 14;
     if (cleaned.length >= minLen || isFinal) {
       if (cleaned) chunks.push(cleaned);
       cursor = endIdx;
@@ -131,18 +131,18 @@ export function extractSpeakableChunks(
 
   // Для самой первой фразы в голосовом диалоге начинаем озвучку на первой же естественной паузе
   if (!isFinal && consumedRawLen === 0 && chunks.length === 0 && cursor === 0) {
-    const firstPart = sliceForScan.slice(0, 140);
+    const firstPart = sliceForScan.slice(0, 95);
     const earlyBreakIdx = Math.max(
-      firstPart.indexOf(', ', 24),
-      firstPart.indexOf('; ', 20),
-      firstPart.indexOf(': ', 18),
-      firstPart.indexOf(' — ', 18),
-      firstPart.indexOf('\n', 16),
+      firstPart.indexOf(', ', 14),
+      firstPart.indexOf('; ', 12),
+      firstPart.indexOf(': ', 12),
+      firstPart.indexOf(' — ', 12),
+      firstPart.indexOf('\n', 10),
     );
-    if (earlyBreakIdx >= 16) {
+    if (earlyBreakIdx >= 10) {
       const candidateRaw = sliceForScan.slice(0, earlyBreakIdx + 1);
       const cleaned = cleanTextForSpeech(candidateRaw);
-      if (cleaned.length >= 18) {
+      if (cleaned.length >= 10) {
         chunks.push(cleaned);
         cursor = earlyBreakIdx + 1;
       }
@@ -150,14 +150,14 @@ export function extractSpeakableChunks(
   }
 
   // Если пришло слишком много текста без точки — режем мягко по запятой/переводу строки
-  if (!isFinal && safeSearchLimit - cursor > 190) {
+  if (!isFinal && safeSearchLimit - cursor > 135) {
     const sub = sliceForScan.slice(cursor);
     const softIdx = Math.max(
-      sub.lastIndexOf(', ', 170),
-      sub.lastIndexOf('; ', 170),
-      sub.lastIndexOf('\n', 170),
+      sub.lastIndexOf(', ', 125),
+      sub.lastIndexOf('; ', 125),
+      sub.lastIndexOf('\n', 125),
     );
-    if (softIdx >= 50) {
+    if (softIdx >= 40) {
       const candidateRaw = sub.slice(0, softIdx + 1);
       const cleaned = cleanTextForSpeech(candidateRaw);
       if (cleaned) chunks.push(cleaned);
@@ -643,9 +643,9 @@ export async function playTtsStreamResponse(
   const reader = res.body.getReader();
   let leftoverByte: number | null = null;
   const timeline = options.timeline;
-  const sentenceGapSec = timeline?.hadAudioBefore ? 0.045 : 0;
+  const sentenceGapSec = timeline?.hadAudioBefore ? 0.025 : 0;
   let nextStartTime =
-    timeline && timeline.nextStartTime > ctx.currentTime + 0.008
+    timeline && timeline.nextStartTime > ctx.currentTime + 0.006
       ? timeline.nextStartTime + sentenceGapSec
       : 0;
   let scheduledCount = 0;
@@ -720,7 +720,7 @@ export async function playTtsStreamResponse(
     const now = ctx.currentTime;
     const hadDiscontinuity = nextStartTime === 0 || nextStartTime < now + 0.004;
     if (hadDiscontinuity) {
-      nextStartTime = now + (isVeryFirstChunkOfTurn ? 0.015 : 0.008);
+      nextStartTime = now + (isVeryFirstChunkOfTurn ? 0.01 : 0.005);
     }
 
     // Короткий мягкий fade-in (4 мс) только на старте нового потока или после микропаузы — убирает щелчки

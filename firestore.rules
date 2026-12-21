@@ -77,7 +77,7 @@ service cloud.firestore {
         && item.keys().hasAll(['title', 'url', 'domain'])
         && item.keys().hasOnly(['title', 'url', 'domain'])
         && item.title is string && item.title.size() <= 200
-        && item.url is string && item.url.size() >= 1 && item.url.size() <= 1000
+        && item.url is string && item.url.size() >= 1 && item.url.size() <= 1000 && item.url.matches('^https?://.*')
         && item.domain is string && item.domain.size() >= 1 && item.domain.size() <= 120;
     }
 
@@ -210,24 +210,6 @@ service cloud.firestore {
         && isValidSliderScore(data.proactivity)
         && isValidSliderScore(data.expressiveness)
         && data.customInstruction is string && data.customInstruction.size() <= 2000
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidSandbox(data, userId, sandboxId) {
-      return data.keys().hasAll(['id', 'userId', 'title', 'description', 'category', 'engine', 'code', 'paramsJson', 'tips', 'version', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'userId', 'title', 'description', 'category', 'engine', 'code', 'paramsJson', 'actionLabel', 'tips', 'version', 'createdAt', 'updatedAt'])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == sandboxId
-        && data.userId is string && data.userId.size() <= 128 && data.userId == userId && data.userId == request.auth.uid
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
-        && data.description is string && data.description.size() <= 600
-        && data.category is string && data.category in ['space', 'physics', 'mechanics', 'city', 'lab', 'nature', 'custom']
-        && data.engine is string && data.engine in ['threejs', 'canvas2d']
-        && data.code is string && data.code.size() >= 1 && data.code.size() <= 120000
-        && data.paramsJson is string && data.paramsJson.size() >= 2 && data.paramsJson.size() <= 12000
-        && (!('actionLabel' in data) || (data.actionLabel is string && data.actionLabel.size() <= 80))
-        && data.tips is list && data.tips.size() <= 6
-        && data.version is int && data.version >= 1 && data.version <= 9999
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -418,42 +400,6 @@ service cloud.firestore {
         );
 
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(memoryId);
-    }
-
-    match /users/{userId}/sandboxes/{sandboxId} {
-      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(sandboxId);
-
-      allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
-
-      allow create: if isVerifiedOwner(userId)
-        && isValidId(userId)
-        && isValidId(sandboxId)
-        && isValidSandbox(incoming(), userId, sandboxId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-
-      allow update: if isVerifiedOwner(userId)
-        && isValidId(userId)
-        && isValidId(sandboxId)
-        && isValidSandbox(incoming(), userId, sandboxId)
-        && incoming().id == existing().id
-        && incoming().userId == existing().userId
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'title',
-          'description',
-          'category',
-          'engine',
-          'code',
-          'paramsJson',
-          'actionLabel',
-          'tips',
-          'version',
-          'updatedAt'
-        ]);
-
-      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(sandboxId);
     }
 
     match /accountPresence/{userId} {
