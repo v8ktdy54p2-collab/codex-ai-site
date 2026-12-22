@@ -15,6 +15,7 @@ import {
 import { ChatComposer } from './components/ChatComposer';
 import { ChatThread } from './components/ChatThread';
 import { ConsentModal, type ConsentStep } from './components/ConsentModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { VoiceModeOverlay } from './components/VoiceModeOverlay';
@@ -362,6 +363,8 @@ export default function App() {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [voiceModeOpen, setVoiceModeOpen] = useState(false);
+  const voiceModeOpenRef = useRef(false);
+  voiceModeOpenRef.current = voiceModeOpen;
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
 
   const initialSyncConsent = useMemo(() => loadConsentFromSyncStorage(), []);
@@ -1228,6 +1231,7 @@ export default function App() {
   const isUnsafeToReloadPage = useCallback(() => {
     return (
       isStreamingRef.current ||
+      voiceModeOpenRef.current ||
       activeIdRef.current !== null ||
       hasActiveChatInteractionRef.current ||
       composerValueRef.current.trim().length > 0 ||
@@ -2909,7 +2913,7 @@ export default function App() {
       const apiHistory = existingConv
         ? existingConv.messages
             .filter((m) => !m.error)
-            .slice(-8)
+            .slice(-12)
             .map((m) => ({
               role: m.role,
               content:
@@ -3777,18 +3781,51 @@ export default function App() {
         getAuthToken={getAuthToken}
       />
 
-      <VoiceModeOverlay
-        isOpen={voiceModeOpen}
-        onClose={() => setVoiceModeOpen(false)}
-        voiceName={normalizeVoiceName(settings.voiceName)}
-        voiceInputEnabled={settings.voiceInputEnabled !== false}
-        voiceOutputEnabled={settings.voiceOutputEnabled !== false}
-        messages={activeConversation?.messages ?? []}
-        activeModelName={currentModelOption.name}
-        onExecuteVoiceTurn={executeVoiceTurn}
-        onExecuteVoiceAudioTurn={executeVoiceAudioTurn}
-        onOpenVoiceSettings={() => setSettingsOpen(true)}
-      />
+      <ErrorBoundary
+        fallback={(reset) => (
+          voiceModeOpen ? (
+            <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[var(--cx-bg)] p-6 text-center text-[var(--cx-text)]">
+              <div className="max-w-sm space-y-4 rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-card)] p-6 shadow-2xl">
+                <p className="text-sm text-[var(--cx-text-body)]">
+                  Голосовой режим столкнулся с ошибкой отображения. Ваши сообщения сохранены.
+                </p>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={reset}
+                    className="inline-flex min-h-[42px] items-center justify-center rounded-xl bg-[var(--cx-accent)] px-4 text-sm font-medium text-white hover:brightness-110"
+                  >
+                    Продолжить разговор
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      reset();
+                      setVoiceModeOpen(false);
+                    }}
+                    className="inline-flex min-h-[42px] items-center justify-center rounded-xl border border-[var(--cx-border)] px-4 text-sm font-medium text-[var(--cx-text-muted)] hover:bg-[var(--cx-hover)]"
+                  >
+                    В чат
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null
+        )}
+      >
+        <VoiceModeOverlay
+          isOpen={voiceModeOpen}
+          onClose={() => setVoiceModeOpen(false)}
+          voiceName={normalizeVoiceName(settings.voiceName)}
+          voiceInputEnabled={settings.voiceInputEnabled !== false}
+          voiceOutputEnabled={settings.voiceOutputEnabled !== false}
+          messages={activeConversation?.messages ?? []}
+          activeModelName={currentModelOption.name}
+          onExecuteVoiceTurn={executeVoiceTurn}
+          onExecuteVoiceAudioTurn={executeVoiceAudioTurn}
+          onOpenVoiceSettings={() => setSettingsOpen(true)}
+        />
+      </ErrorBoundary>
 
       <ConsentModal
         isOpen={consentModalOpen}

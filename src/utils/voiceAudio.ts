@@ -80,6 +80,7 @@ export function pickVoiceRecorderMimeType(): string | undefined {
 }
 
 export function cleanTextForSpeech(rawText: string): string {
+  if (typeof rawText !== 'string' || !rawText) return '';
   return rawText
     .replace(/```[\s\S]*?```/g, ' код приведён в чате ')
     .replace(/`([^`]+)`/g, '$1')
@@ -131,18 +132,18 @@ export function extractSpeakableChunks(
 
   // Для самой первой фразы в голосовом диалоге начинаем озвучку на первой же естественной паузе
   if (!isFinal && consumedRawLen === 0 && chunks.length === 0 && cursor === 0) {
-    const firstPart = sliceForScan.slice(0, 95);
+    const firstPart = sliceForScan.slice(0, 90);
     const earlyBreakIdx = Math.max(
-      firstPart.indexOf(', ', 14),
-      firstPart.indexOf('; ', 12),
-      firstPart.indexOf(': ', 12),
-      firstPart.indexOf(' — ', 12),
-      firstPart.indexOf('\n', 10),
+      firstPart.indexOf(', ', 10),
+      firstPart.indexOf('; ', 10),
+      firstPart.indexOf(': ', 10),
+      firstPart.indexOf(' — ', 10),
+      firstPart.indexOf('\n', 8),
     );
-    if (earlyBreakIdx >= 10) {
+    if (earlyBreakIdx >= 8) {
       const candidateRaw = sliceForScan.slice(0, earlyBreakIdx + 1);
       const cleaned = cleanTextForSpeech(candidateRaw);
-      if (cleaned.length >= 10) {
+      if (cleaned.length >= 8) {
         chunks.push(cleaned);
         cursor = earlyBreakIdx + 1;
       }
@@ -759,9 +760,18 @@ export async function playTtsStreamResponse(
         }
         resolve();
       };
+      try {
+        source.start(startAt);
+      } catch {
+        activeScheduledSources.delete(source);
+        try {
+          source.disconnect();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }
     });
-
-    source.start(startAt);
   };
 
   try {
@@ -1152,40 +1162,22 @@ export interface PcmWavCollector {
   dispose: () => void;
 }
 
-function downsampleAndEncodeWav(
-  chunks: Float32Array[],
+const MAX_INLINE_WAV_BYTES = 14_500_000;
+
+function encodeInt16SegmentsWav(
+  chunks: Int16Array[],
   totalSamples: number,
   srcSampleRate: number,
   peak: number,
 ): Blob {
-  const merged = new Float32Array(totalSamples);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.length;
+  // Keep normal phrases at full 16 kHz; automatically step down to 8 kHz for >7 min monologues
+  // so 15 uninterrupted minutes fit safely under server & Gemini inline payload limits.
+  let factor = 1;
+  if (srcSampleRate >= 16000 && totalSamples * 2 > MAX_INLINE_WAV_BYTES) {
+    factor = 2;
   }
-
-  const targetRate = srcSampleRate >= 16000 ? 16000 : Math.max(8000, Math.round(srcSampleRate));
-  let resampled: Float32Array;
-  if (srcSampleRate === targetRate) {
-    resampled = merged;
-  } else {
-    const ratio = srcSampleRate / targetRate;
-    const outLen = Math.max(1, Math.floor(totalSamples / ratio));
-    resampled = new Float32Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      const start = Math.floor(i * ratio);
-      let end = Math.ceil((i + 1) * ratio);
-      if (end <= start) end = start + 1;
-      if (end > totalSamples) end = totalSamples;
-      let sum = 0;
-      const count = end - start;
-      for (let j = start; j < end; j++) {
-        sum += merged[j];
-      }
-      resampled[i] = count > 0 ? sum / count : 0;
-    }
-  }
+  const targetRate = Math.max(8000, Math.round(srcSampleRate / factor));
+  const outSamples = Math.max(1, Math.floor(totalSamples / factor));
 
   // Лёгкое выравнивание громкости для тихой речи без переусиления фонового шума
   let gain = 1;
@@ -1193,7 +1185,7 @@ function downsampleAndEncodeWav(
     gain = Math.min(4.2, 0.55 / peak);
   }
 
-  const dataBytes = resampled.length * 2;
+  const dataBytes = outSamples * 2;
   const wavBuffer = new ArrayBuffer(44 + dataBytes);
   const view = new DataView(wavBuffer);
   const writeAscii = (pos: number, text: string) => {
@@ -1216,13 +1208,31 @@ function downsampleAndEncodeWav(
   writeAscii(36, 'data');
   view.setUint32(40, dataBytes, true);
 
-  for (let i = 0; i < resampled.length; i++) {
-    let s = resampled[i] * gain;
-    if (s > 0.96 || s < -0.96) {
-      s = Math.tanh(s);
+  let writeIdx = 0;
+  let pairCarry = 0;
+  let hasCarry = false;
+  for (let c = 0; c < chunks.length && writeIdx < outSamples; c++) {
+    const seg = chunks[c];
+    for (let i = 0; i < seg.length && writeIdx < outSamples; i++) {
+      let norm: number;
+      if (factor === 1) {
+        norm = seg[i] / 32767;
+      } else if (!hasCarry) {
+        pairCarry = seg[i];
+        hasCarry = true;
+        continue;
+      } else {
+        norm = (pairCarry + seg[i]) * 0.5 / 32767;
+        hasCarry = false;
+      }
+      let s = norm * gain;
+      if (s > 0.96 || s < -0.96) {
+        s = Math.tanh(s);
+      }
+      const clamped = Math.max(-1, Math.min(1, s));
+      view.setInt16(44 + writeIdx * 2, Math.round(clamped * 32767), true);
+      writeIdx += 1;
     }
-    const clamped = Math.max(-1, Math.min(1, s));
-    view.setInt16(44 + i * 2, Math.round(clamped * 32767), true);
   }
 
   return new Blob([wavBuffer], { type: 'audio/wav' });
@@ -1232,14 +1242,16 @@ export function createPcmWavCollector(
   ctx: AudioContext,
   source: MediaStreamAudioSourceNode,
 ): PcmWavCollector | null {
-  if (typeof ctx.createScriptProcessor !== 'function') {
+  if (!ctx || ctx.state === 'closed' || typeof ctx.createScriptProcessor !== 'function') {
     return null;
   }
 
   const srcRate = ctx.sampleRate || 48000;
-  const maxPreRollSamples = Math.round(srcRate * 1.4);
-  const keepBeforeSpeechSamples = Math.round(srcRate * 0.55);
-  const maxUtteranceSamples = Math.round(srcRate * 46);
+  const targetRate = srcRate >= 16000 ? 16000 : Math.max(8000, Math.round(srcRate));
+  const maxPreRollSamples = Math.round(targetRate * 1.4);
+  const keepBeforeSpeechSamples = Math.round(targetRate * 0.55);
+  // Up to 902s (15 min) per uninterrupted utterance stored as Int16 (~28.8 MB max RAM — half of Float32)
+  const maxUtteranceSamples = Math.round(targetRate * 902);
 
   let disposed = false;
   let speechStarted = false;
@@ -1248,7 +1260,7 @@ export function createPcmWavCollector(
 
   interface PcmSegment {
     startSample: number;
-    data: Float32Array;
+    data: Int16Array;
     peak: number;
   }
   const segments: PcmSegment[] = [];
@@ -1263,13 +1275,37 @@ export function createPcmWavCollector(
     const ch = ev.inputBuffer.getChannelData(0);
     if (!ch || ch.length === 0) return;
 
-    const copy = new Float32Array(ch.length);
+    let copy: Int16Array;
     let segPeak = 0;
-    for (let i = 0; i < ch.length; i++) {
-      const v = ch[i];
-      copy[i] = v;
-      const a = v < 0 ? -v : v;
-      if (a > segPeak) segPeak = a;
+    if (srcRate === targetRate) {
+      copy = new Int16Array(ch.length);
+      for (let i = 0; i < ch.length; i++) {
+        const v = ch[i];
+        const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
+        copy[i] = Math.round(clamped * 32767);
+        const a = v < 0 ? -v : v;
+        if (a > segPeak) segPeak = a;
+      }
+    } else {
+      const ratio = srcRate / targetRate;
+      const outLen = Math.max(1, Math.floor(ch.length / ratio));
+      copy = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        let end = Math.ceil((i + 1) * ratio);
+        if (end <= start) end = start + 1;
+        if (end > ch.length) end = ch.length;
+        let sum = 0;
+        const count = end - start;
+        for (let j = start; j < end; j++) {
+          sum += ch[j];
+        }
+        const v = count > 0 ? sum / count : 0;
+        const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
+        copy[i] = Math.round(clamped * 32767);
+        const a = v < 0 ? -v : v;
+        if (a > segPeak) segPeak = a;
+      }
     }
 
     segments.push({
@@ -1335,7 +1371,7 @@ export function createPcmWavCollector(
       disconnectAll();
       if (segments.length === 0) return null;
 
-      const selected: Float32Array[] = [];
+      const selected: Int16Array[] = [];
       let selectedCount = 0;
       let peak = 0;
 
@@ -1349,10 +1385,10 @@ export function createPcmWavCollector(
       }
 
       segments.length = 0;
-      if (selectedCount < Math.round(srcRate * 0.12) || peak < 0.00025) {
+      if (selectedCount < Math.round(targetRate * 0.12) || peak < 0.00025) {
         return null;
       }
-      return downsampleAndEncodeWav(selected, selectedCount, srcRate, peak);
+      return encodeInt16SegmentsWav(selected, selectedCount, targetRate, peak);
     },
     dispose: () => {
       disconnectAll();
@@ -1360,4 +1396,5 @@ export function createPcmWavCollector(
     },
   };
 }
+
 

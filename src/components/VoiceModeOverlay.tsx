@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Send,
   Settings,
+  Timer,
   Waves,
   X,
 } from 'lucide-react';
@@ -37,6 +38,18 @@ import {
 import { CodexLogo } from './CodexLogo';
 
 export type VoicePhase = 'idle' | 'listening' | 'thinking' | 'speaking' | 'paused' | 'error';
+
+type VoicePauseMode = 'smart' | 'long' | 'manual';
+const VOICE_PAUSE_MODE_KEY = 'codex_voice_pause_mode';
+const readInitialPauseMode = (): VoicePauseMode => {
+  try {
+    const saved = window.localStorage.getItem(VOICE_PAUSE_MODE_KEY);
+    if (saved === 'smart' || saved === 'long' || saved === 'manual') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'smart';
+};
 
 interface VoiceModeOverlayProps {
   isOpen: boolean;
@@ -120,6 +133,7 @@ export function VoiceModeOverlay({
   const [autoBargeIn, setAutoBargeIn] = useState<boolean>(() => capabilities.supportsAutoBargeIn);
   const [speechDetectedNow, setSpeechDetectedNow] = useState<boolean>(false);
   const [micMuted, setMicMuted] = useState<boolean>(false);
+  const [pauseMode, setPauseMode] = useState<VoicePauseMode>(readInitialPauseMode);
 
   const mountedRef = useRef(true);
   const isOpenRef = useRef(isOpen);
@@ -129,6 +143,30 @@ export function VoiceModeOverlay({
   const autoBargeInRef = useRef<boolean>(autoBargeIn);
   autoBargeInRef.current = autoBargeIn;
   const micMutedRef = useRef<boolean>(false);
+  const pauseModeRef = useRef<VoicePauseMode>(pauseMode);
+  pauseModeRef.current = pauseMode;
+
+  const cyclePauseMode = useCallback(() => {
+    setPauseMode((prev) => {
+      const next: VoicePauseMode = prev === 'smart' ? 'long' : prev === 'long' ? 'manual' : 'smart';
+      try {
+        window.localStorage.setItem(VOICE_PAUSE_MODE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      pauseModeRef.current = next;
+      if (phaseRef.current === 'listening') {
+        setStatusDetail(
+          next === 'manual'
+            ? 'Без авто-паузы — говорите сколько нужно и нажмите «Отправить фразу»'
+            : next === 'long'
+              ? 'Долгие паузы (3.5 с) — можно спокойно думать между фразами'
+              : 'Слушаю вас — можно делать естественные паузы...',
+        );
+      }
+      return next;
+    });
+  }, []);
 
   const sessionGenRef = useRef(0);
   const turnGenRef = useRef(0);
@@ -147,6 +185,7 @@ export function VoiceModeOverlay({
   const bargeSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const resumeTimerRef = useRef<number | null>(null);
   const stopSafetyTimerRef = useRef<number | null>(null);
+  const consecutiveTransientErrRef = useRef(0);
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Реактивная визуализация орбиты и звуковых волн через CSS-переменные (60 FPS без ре-рендеров)
@@ -586,8 +625,8 @@ export function VoiceModeOverlay({
             clearBargeInMonitor();
             return;
           }
-          // Короткая задержка 320мс после старта звука, чтобы эхоподавление адаптировалось
-          if (Date.now() - startedAt < 320) {
+          // Короткая задержка 520мс после старта звука, чтобы эхоподавление адаптировалось и ответ не перебивал сам себя
+          if (Date.now() - startedAt < 520) {
             return;
           }
 
@@ -598,9 +637,9 @@ export function VoiceModeOverlay({
             sumSq += norm * norm;
           }
           const rms = Math.sqrt(sumSq / data.length);
-          if (rms > 0.065) {
+          if (rms > 0.088) {
             consecutiveLoud += 1;
-            if (consecutiveLoud >= 4) {
+            if (consecutiveLoud >= 5) {
               clearBargeInMonitor();
               handleInterruptAndListen();
             }
@@ -639,20 +678,31 @@ export function VoiceModeOverlay({
 
       const abortController = new AbortController();
       activeTurnAbortRef.current = abortController;
+      const maxBlobSize = Math.max(audioBlob?.size ?? 0, fallbackAudioBlob?.size ?? 0);
+      const estimatedTimeoutMs = Math.min(
+        180000,
+        Math.max(28000, 22000 + Math.ceil(maxBlobSize / 120000) * 1500),
+      );
       let turnTimedOut = false;
-      let turnTimeoutId: number | null = window.setTimeout(() => {
-        turnTimeoutId = null;
-        if (!abortController.signal.aborted) {
-          turnTimedOut = true;
-          abortController.abort(new DOMException('Voice turn timed out', 'TimeoutError'));
-        }
-      }, 24000);
+      let turnTimeoutId: number | null = null;
       const clearTurnTimeout = () => {
         if (turnTimeoutId !== null) {
           window.clearTimeout(turnTimeoutId);
           turnTimeoutId = null;
         }
       };
+      const bumpTurnTimeout = (ms = estimatedTimeoutMs) => {
+        clearTurnTimeout();
+        if (abortController.signal.aborted) return;
+        turnTimeoutId = window.setTimeout(() => {
+          turnTimeoutId = null;
+          if (!abortController.signal.aborted) {
+            turnTimedOut = true;
+            abortController.abort(new DOMException('Voice turn timed out', 'TimeoutError'));
+          }
+        }, ms);
+      };
+      bumpTurnTimeout(estimatedTimeoutMs);
 
       setPhaseSync('thinking');
       setStatusDetail(onExecuteVoiceAudioTurn ? 'Слушаю смысл и готовлю ответ...' : 'Распознаю вашу фразу...');
@@ -719,7 +769,7 @@ export function VoiceModeOverlay({
           const runAudioTurnTtsWorker = async (): Promise<void> => {
             if (!voiceOutputEnabled) return;
             let prefetchedIndex = -1;
-            let prefetchedStreamPromise: Promise<Response> | null = null;
+            let prefetchedStreamPromise: Promise<Response | null> | null = null;
 
             const startPrefetchIfReady = (idx: number) => {
               if (
@@ -728,11 +778,13 @@ export function VoiceModeOverlay({
                 !abortController.signal.aborted
               ) {
                 prefetchedIndex = idx;
-                prefetchedStreamPromise = startTtsStreamFetch(
+                const p = startTtsStreamFetch(
                   pendingSentenceTexts[idx],
                   voiceName,
                   abortController.signal,
                 );
+                // Swallow unhandled rejections if turn ends or aborts before this chunk is consumed
+                prefetchedStreamPromise = p.catch(() => null);
               }
             };
 
@@ -760,14 +812,15 @@ export function VoiceModeOverlay({
                 continue;
               }
 
-              const currentStreamPromise =
-                prefetchedIndex === cursor && prefetchedStreamPromise
-                  ? prefetchedStreamPromise
-                  : startTtsStreamFetch(
-                      pendingSentenceTexts[cursor],
-                      voiceName,
-                      abortController.signal,
-                    );
+              const prefetched =
+                prefetchedIndex === cursor ? await prefetchedStreamPromise : null;
+              const currentStreamPromise = prefetched
+                ? Promise.resolve(prefetched)
+                : startTtsStreamFetch(
+                    pendingSentenceTexts[cursor],
+                    voiceName,
+                    abortController.signal,
+                  );
 
               startPrefetchIfReady(cursor + 1);
 
@@ -839,9 +892,11 @@ export function VoiceModeOverlay({
                     setNonFatalNotice(
                       retryErr instanceof Error
                         ? retryErr.message
-                        : 'Не удалось озвучить ответ.',
+                        : 'Не удалось озвучить часть ответа.',
                     );
-                    return;
+                    if (isQuotaOrBlock) return;
+                    cursor += 1;
+                    continue;
                   }
                 }
                 setNonFatalNotice(errMsg || 'Не удалось озвучить ответ.');
@@ -867,6 +922,7 @@ export function VoiceModeOverlay({
               ) {
                 return;
               }
+              bumpTurnTimeout(24000);
               setLiveUserDraft(accumulatedTr);
             },
             onUserTranscriptFinal: (finalTr) => {
@@ -879,6 +935,7 @@ export function VoiceModeOverlay({
               ) {
                 return;
               }
+              bumpTurnTimeout(24000);
               setLiveUserDraft(finalTr);
               setStatusDetail('Codex AI отвечает...');
             },
@@ -892,6 +949,7 @@ export function VoiceModeOverlay({
               ) {
                 return;
               }
+              bumpTurnTimeout(24000);
               setLiveAssistantDraft(accumulated);
               enqueueChunksFromText(accumulated, false);
             },
@@ -1008,9 +1066,32 @@ export function VoiceModeOverlay({
 
             if (fallbackTranscriptCandidate === null) {
               streamFinished = true;
+              clearTurnTimeout();
               wakeWorker();
               stopTtsNodesKeepingVoiceLock();
               clearBargeInMonitor();
+              const isFatalErr = /лимит|ключ|остановлено разработчиком|запрещ|микрофон/i.test(
+                audioTurnResult.error,
+              );
+              if (!isFatalErr && consecutiveTransientErrRef.current < 5 && voiceInputEnabled && !micMutedRef.current) {
+                consecutiveTransientErrRef.current += 1;
+                const retryDelayMs = Math.min(3000, 900 + consecutiveTransientErrRef.current * 400);
+                setNonFatalNotice('Связь на секунду прервалась — слушаю дальше...');
+                setStatusDetail('Восстанавливаю диалог...');
+                setPhaseSync('thinking');
+                resumeTimerRef.current = window.setTimeout(() => {
+                  if (
+                    mountedRef.current &&
+                    isOpenRef.current &&
+                    sessionGenRef.current === sessionGen &&
+                    turnGenRef.current === turnGen &&
+                    !micMutedRef.current
+                  ) {
+                    void startListeningRef.current();
+                  }
+                }, retryDelayMs);
+                return;
+              }
               setErrorText(audioTurnResult.error);
               setPhaseSync('error');
               setStatusDetail('Не удалось получить ответ');
@@ -1019,6 +1100,7 @@ export function VoiceModeOverlay({
           }
 
           if (fallbackTranscriptCandidate === null) {
+            consecutiveTransientErrRef.current = 0;
             if (audioTurnResult.assistantText) {
               setLiveAssistantDraft(audioTurnResult.assistantText);
               enqueueChunksFromText(audioTurnResult.assistantText, true);
@@ -1160,7 +1242,7 @@ export function VoiceModeOverlay({
         const runTtsQueueWorker = async (): Promise<void> => {
           if (!voiceOutputEnabled) return;
           let prefetchedIndex = -1;
-          let prefetchedStreamPromise: Promise<Response> | null = null;
+          let prefetchedStreamPromise: Promise<Response | null> | null = null;
 
           const startPrefetchIfReady = (idx: number) => {
             if (
@@ -1169,11 +1251,12 @@ export function VoiceModeOverlay({
               !abortController.signal.aborted
             ) {
               prefetchedIndex = idx;
-              prefetchedStreamPromise = startTtsStreamFetch(
+              const p = startTtsStreamFetch(
                 pendingSentenceTexts[idx],
                 voiceName,
                 abortController.signal,
               );
+              prefetchedStreamPromise = p.catch(() => null);
             }
           };
 
@@ -1201,14 +1284,15 @@ export function VoiceModeOverlay({
               continue;
             }
 
-            const currentStreamPromise =
-              prefetchedIndex === cursor && prefetchedStreamPromise
-                ? prefetchedStreamPromise
-                : startTtsStreamFetch(
-                    pendingSentenceTexts[cursor],
-                    voiceName,
-                    abortController.signal,
-                  );
+            const prefetched =
+              prefetchedIndex === cursor ? await prefetchedStreamPromise : null;
+            const currentStreamPromise = prefetched
+              ? Promise.resolve(prefetched)
+              : startTtsStreamFetch(
+                  pendingSentenceTexts[cursor],
+                  voiceName,
+                  abortController.signal,
+                );
 
             // Предзагрузка следующего предложения, пока текущее стримится и звучит
             startPrefetchIfReady(cursor + 1);
@@ -1653,9 +1737,9 @@ export function VoiceModeOverlay({
         recorder = mimeType
           ? new MediaRecorder(
               stream,
-              useSinglePassContainer ? { mimeType } : { mimeType, audioBitsPerSecond: 64000 },
+              useSinglePassContainer ? { mimeType } : { mimeType, audioBitsPerSecond: 32000 },
             )
-          : new MediaRecorder(stream, useSinglePassContainer ? undefined : { audioBitsPerSecond: 64000 });
+          : new MediaRecorder(stream, useSinglePassContainer ? undefined : { audioBitsPerSecond: 32000 });
       } catch {
         try {
           recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
@@ -1769,7 +1853,13 @@ export function VoiceModeOverlay({
     }
 
     setPhaseSync('listening');
-    setStatusDetail('Слушаю вас — говорите естественно...');
+    setStatusDetail(
+      pauseModeRef.current === 'manual'
+        ? 'Без авто-паузы — говорите сколько нужно и нажмите «Отправить фразу»'
+        : pauseModeRef.current === 'long'
+          ? 'Долгие паузы (3.5 с) — можно спокойно думать между фразами'
+          : 'Слушаю вас — можно делать естественные паузы...',
+    );
 
     // Запускаем анализатор уровня звука и параллельный PCM->WAV сборщик в Mic AudioContext
     if (ctx) {
@@ -1844,6 +1934,33 @@ export function VoiceModeOverlay({
             return;
           }
 
+          // Если мобильный ОС неожиданно сбросил микрофон (звонок, Bluetooth), мягко перезапускаем запись
+          const audioTracks = stream.getAudioTracks();
+          if (audioTracks.length > 0 && audioTracks.every((t) => t.readyState === 'ended')) {
+            triggeringStop = true;
+            clearVadMonitor();
+            stopActiveRecorder(true);
+            if (micStreamRef.current === stream) {
+              stopMediaStream(stream);
+              micStreamRef.current = null;
+            }
+            if (!micMutedRef.current && voiceInputEnabled) {
+              setNonFatalNotice('Микрофон на секунду переподключился — слушаю дальше...');
+              resumeTimerRef.current = window.setTimeout(() => {
+                if (
+                  mountedRef.current &&
+                  isOpenRef.current &&
+                  sessionGenRef.current === sessionGen &&
+                  turnGenRef.current === turnGen &&
+                  !micMutedRef.current
+                ) {
+                  void startListeningRef.current();
+                }
+              }, 600);
+            }
+            return;
+          }
+
           const speechThreshold = Math.max(0.009, noiseFloor * 1.4);
           if (rms >= speechThreshold) {
             speechFrames += 1;
@@ -1853,7 +1970,13 @@ export function VoiceModeOverlay({
               firstSpeechAt = now;
               pcmCollectorRef.current?.markSpeechStarted();
               setSpeechDetectedNow(true);
-              setStatusDetail('Слышу вас — после паузы отправлю сразу...');
+              setStatusDetail(
+                pauseModeRef.current === 'manual'
+                  ? 'Записываю без перерыва — нажмите «Отправить фразу», когда закончите'
+                  : pauseModeRef.current === 'long'
+                    ? 'Слышу вас — жду долгую паузу (3.5 с) перед отправкой'
+                    : 'Слышу вас — можно делать паузы, не перебью',
+              );
             }
           } else {
             if (!hasSpoken) {
@@ -1865,13 +1988,29 @@ export function VoiceModeOverlay({
           if (hasSpoken) {
             const silenceDuration = now - lastSpeechAt;
             const utteranceDuration = now - firstSpeechAt;
-            const requiredSilence = utteranceDuration >= 320 ? 310 : 380;
-            if (
-              (silenceDuration >= requiredSilence && utteranceDuration >= 140) ||
-              utteranceDuration >= 45000
-            ) {
-              triggeringStop = true;
-              commitCurrentListeningUtterance();
+            const currentPauseMode = pauseModeRef.current;
+            const hitMaxDuration = utteranceDuration >= 900000; // 15 минут без перерыва
+            if (currentPauseMode === 'manual') {
+              if (hitMaxDuration) {
+                triggeringStop = true;
+                commitCurrentListeningUtterance();
+              }
+            } else {
+              const requiredSilence =
+                currentPauseMode === 'long'
+                  ? 3500
+                  : utteranceDuration >= 12000
+                    ? 1150
+                    : utteranceDuration >= 3000
+                      ? 780
+                      : 520;
+              if (
+                (silenceDuration >= requiredSilence && utteranceDuration >= 180) ||
+                hitMaxDuration
+              ) {
+                triggeringStop = true;
+                commitCurrentListeningUtterance();
+              }
             }
           }
         }, 30);
@@ -1941,6 +2080,7 @@ export function VoiceModeOverlay({
 
     return () => {
       sessionGenRef.current += 1;
+      consecutiveTransientErrRef.current = 0;
       teardownHardwareAndTasks(true);
       if (globalLockGenRef.current !== null) {
         finishGlobalVoiceSessionLock();
@@ -1948,6 +2088,54 @@ export function VoiceModeOverlay({
       }
     };
   }, [isOpen, voiceInputEnabled, teardownHardwareAndTasks, setPhaseSync]);
+
+  // Screen Wake Lock: не даём экрану телефона/планшета гаснуть во время долгого голосового разговора
+  useEffect(() => {
+    if (!isOpen) return;
+    const nav = navigator as Navigator & {
+      wakeLock?: {
+        request: (type: 'screen') => Promise<{ release: () => Promise<void> }>;
+      };
+    };
+    if (!nav.wakeLock) return;
+
+    let disposed = false;
+    let sentinel: { release: () => Promise<void> } | null = null;
+
+    const requestLock = async () => {
+      if (disposed || document.visibilityState !== 'visible' || sentinel) return;
+      try {
+        const acquired = await nav.wakeLock!.request('screen');
+        if (disposed) {
+          void acquired.release().catch(() => {});
+          return;
+        }
+        sentinel = acquired;
+      } catch {
+        // Игнорируем, если браузер не позволяет удерживать Wake Lock
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        sentinel = null;
+        void requestLock();
+      }
+    };
+
+    void requestLock();
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (sentinel) {
+        const toRelease = sentinel;
+        sentinel = null;
+        void toRelease.release().catch(() => {});
+      }
+    };
+  }, [isOpen]);
 
   const handleToggleMicMute = () => {
     if (!voiceInputEnabled) return;
@@ -2013,7 +2201,13 @@ export function VoiceModeOverlay({
     onClose();
   };
 
-  const recentTranscript = messages.slice(-6);
+  const recentTranscript = useMemo(
+    () =>
+      Array.isArray(messages)
+        ? messages.filter((m): m is Message => Boolean(m && typeof m === 'object' && m.id)).slice(-6)
+        : [],
+    [messages],
+  );
 
   const phaseHeadline =
     phase === 'listening'
@@ -2387,13 +2581,14 @@ export function VoiceModeOverlay({
               )}
             </motion.div>
 
-            {/* Нижняя панель управления */}
+            {/* Нижняя панель управления (фиксированные зоны, чтобы кнопки не прыгали при смене фазы) */}
             <motion.div
               initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.3, delay: 0.12, ease: [0.16, 1, 0.3, 1] }}
-              className="flex w-full shrink-0 flex-wrap items-center justify-center gap-2.5 pt-1"
+              className="flex w-full shrink-0 flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2 pt-1"
             >
+              <div className="flex flex-wrap items-center justify-center gap-2">
               {phase === 'listening' && (
                 <button
                   type="button"
@@ -2417,6 +2612,30 @@ export function VoiceModeOverlay({
                 >
                   <Hand className="h-4 w-4 shrink-0 text-amber-400" />
                   <span>Перебить и сказать</span>
+                </button>
+              )}
+
+              {voiceInputEnabled && (
+                <button
+                  type="button"
+                  onClick={cyclePauseMode}
+                  className={`inline-flex min-h-[46px] items-center gap-2 rounded-2xl border px-3.5 text-xs sm:text-sm font-medium transition-colors active:scale-[0.98] whitespace-nowrap shrink-0 ${
+                    pauseMode === 'manual'
+                      ? 'border-emerald-500/45 bg-emerald-500/15 text-[var(--cx-text)] hover:bg-emerald-500/25'
+                      : pauseMode === 'long'
+                        ? 'border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] text-[var(--cx-accent-text)] hover:bg-[var(--cx-accent-soft-hover)]'
+                        : 'border-[var(--cx-border-strong)] bg-[var(--cx-card)] text-[var(--cx-text-muted)] hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)]'
+                  }`}
+                  title="Переключить ожидание паузы: Авто (0.5–1.1 с) → Долгая (3.5 с) → Без авто-паузы (вручную)"
+                >
+                  <Timer className="h-4 w-4 shrink-0" />
+                  <span>
+                    {pauseMode === 'manual'
+                      ? 'Без авто-паузы'
+                      : pauseMode === 'long'
+                        ? 'Пауза: 3.5 с'
+                        : 'Пауза: авто'}
+                  </span>
                 </button>
               )}
 
@@ -2458,10 +2677,12 @@ export function VoiceModeOverlay({
                 </button>
               )}
 
+              </div>
+
               <button
                 type="button"
                 onClick={handleEndConversation}
-                className="inline-flex min-h-[46px] items-center gap-2 rounded-2xl bg-rose-600 px-5 text-xs sm:text-sm font-medium text-white shadow-lg shadow-rose-900/30 transition-colors hover:bg-rose-500 active:scale-[0.98] whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-2xl bg-rose-600 px-5 text-xs sm:text-sm font-medium text-white shadow-lg shadow-rose-900/30 transition-colors hover:bg-rose-500 active:scale-[0.98] whitespace-nowrap shrink-0"
               >
                 <PhoneOff className="h-4 w-4 shrink-0" />
                 <span>Завершить разговор</span>

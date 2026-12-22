@@ -370,10 +370,8 @@ function isBlockedExternalHost(rawHostname: string): boolean {
       host.startsWith('fe80:') ||
       host.startsWith('fc') ||
       host.startsWith('fd') ||
-      host.includes('::ffff:127.') ||
-      host.includes('::ffff:10.') ||
-      host.includes('::ffff:169.254.') ||
-      host.includes('::ffff:192.168.')
+      host.includes('::ffff:') ||
+      host.startsWith('64:ff9b:')
     ) {
       return true;
     }
@@ -1085,7 +1083,7 @@ const audioUpload = multer({
   storage: multer.memoryStorage(),
   limits: {
     files: 1,
-    fileSize: 15 * 1024 * 1024, // 15 MB
+    fileSize: 16 * 1024 * 1024, // 16 MB (до 15 мин 8 кГц WAV или ~60+ мин 32 кбит/с Opus)
   },
 });
 
@@ -1220,7 +1218,8 @@ async function startServer(): Promise<void> {
   };
 
   const chatLimiter = createRateLimiter(60_000, 30, 'чат');
-  const voiceLimiter = createRateLimiter(60_000, 30, 'голос');
+  const voiceTurnLimiter = createRateLimiter(60_000, 45, 'голос');
+  const ttsLimiter = createRateLimiter(60_000, 150, 'озвучка');
   const memoryLimiter = createRateLimiter(60_000, 30, 'память');
   const authCookieLimiter = createRateLimiter(60_000, 40, 'сессия');
   const presenceLimiter = createRateLimiter(60_000, 60, 'присутствие');
@@ -4033,7 +4032,7 @@ async function startServer(): Promise<void> {
 
   let transcribePrimaryUnavailable = false;
 
-  app.post('/api/transcribe', voiceLimiter, (req: Request, res: Response) => {
+  app.post('/api/transcribe', voiceTurnLimiter, (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
       res.status(503).json({
         code: 'SERVER_PAUSED',
@@ -4141,7 +4140,11 @@ async function startServer(): Promise<void> {
       // Dedicated transcription models (gemini-transcribe-1, gemini-3.5-transcribe) require v1beta
       const ai = getGeminiClientWithVersion(apiKey, 'v1beta');
       const abortController = new AbortController();
-      const timeoutTimer = setTimeout(() => abortController.abort(), 15000);
+      const transcribeTotalMs = Math.min(
+        180000,
+        Math.max(18000, 15000 + Math.ceil(buf.length / 120000) * 1500),
+      );
+      const timeoutTimer = setTimeout(() => abortController.abort(), transcribeTotalMs);
       res.on('close', () => {
         if (!res.writableEnded) {
           abortController.abort();
@@ -4332,12 +4335,12 @@ async function startServer(): Promise<void> {
         let winner: { iterator: AsyncIterator<{ text?: string }>; firstDelta: string };
         try {
           winner = transcribePrimaryUnavailable
-            ? await raceTranscribeModels('gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 550, 3800)
-            : await raceTranscribeModels('gemini-transcribe-1', 'gemini-3.5-transcribe', 550, 3800);
+            ? await raceTranscribeModels('gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 360, 3000)
+            : await raceTranscribeModels('gemini-transcribe-1', 'gemini-3.5-transcribe', 360, 3000);
         } catch (firstErr: unknown) {
           if (abortController.signal.aborted) throw firstErr;
           const retryController = new AbortController();
-          winner = await openTranscribeStream('gemini-3.5-flash-lite', retryController, 4200);
+          winner = await openTranscribeStream('gemini-3.5-flash-lite', retryController, 3600);
         }
 
         if (wantsStream) {
@@ -4437,7 +4440,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/voice-turn', voiceLimiter, (req: Request, res: Response) => {
+  app.post('/api/voice-turn', voiceTurnLimiter, (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
       res.status(503).json({
         code: 'SERVER_PAUSED',
@@ -4613,11 +4616,11 @@ AI: <сразу твой короткий (1–3 предложения), жив
 
       const rawHistory = Array.isArray(meta.history) ? meta.history : [];
       const normalizedHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-      for (const m of rawHistory.slice(-6)) {
+      for (const m of rawHistory.slice(-12)) {
         if (!m || typeof m !== 'object') continue;
         const role = (m as { role?: unknown }).role;
         const content = typeof (m as { content?: unknown }).content === 'string'
-          ? (m as { content: string }).content.trim().slice(0, 1200)
+          ? (m as { content: string }).content.trim().slice(0, 800)
           : '';
         if ((role !== 'user' && role !== 'assistant') || !content) continue;
         const prev = normalizedHistory[normalizedHistory.length - 1];
@@ -4662,7 +4665,11 @@ AI: <сразу твой короткий (1–3 предложения), жив
 
       const ai = getGeminiClientWithVersion(apiKey, 'v1beta');
       const abortController = new AbortController();
-      const totalTimer = setTimeout(() => abortController.abort(), 22000);
+      const voiceTotalMs = Math.min(
+        180000,
+        Math.max(28000, 22000 + Math.ceil(buf.length / 120000) * 1500),
+      );
+      const totalTimer = setTimeout(() => abortController.abort(), voiceTotalMs);
       res.on('close', () => {
         if (!res.writableEnded) {
           abortController.abort();
@@ -4742,7 +4749,12 @@ AI: <сразу твой короткий (1–3 предложения), жив
             const step = await raceWithMs(iterator.next(), remainingMs(), triggerTimeout);
             if (step.done) return { model, iterator, firstDelta: '', controller };
             const delta = step.value?.text || '';
-            if (delta) return { model, iterator, firstDelta: delta, controller };
+            if (delta) {
+              if (/^\s*<noise>\s*$/i.test(delta)) {
+                throw new Error('NOISE_TOKEN_FILTERED');
+              }
+              return { model, iterator, firstDelta: delta, controller };
+            }
           }
         } catch (err: unknown) {
           const msg =
@@ -4770,27 +4782,32 @@ AI: <сразу твой короткий (1–3 предложения), жив
 
       try {
         const voiceModelCandidates = [
-          'gemini-3.5-flash-lite',
           'gemini-3.1-flash-lite',
+          'gemini-3.5-flash-lite',
           'gemini-4-hydrogen',
         ];
         const availableVoiceModels = voiceModelCandidates.filter(
           (m) => !isModelInCooldown(m) && !isModelDailyExhausted(m) && !isModelOverloaded(m),
         );
-        const primaryModel = availableVoiceModels[0] ?? 'gemini-3.5-flash-lite';
+        const primaryModel = availableVoiceModels[0] ?? 'gemini-3.1-flash-lite';
         const secondaryModel =
           availableVoiceModels[1] ??
           voiceModelCandidates.find((m) => m !== primaryModel) ??
-          'gemini-3.1-flash-lite';
+          'gemini-3.5-flash-lite';
 
         const thinkingForVoiceModel = (m: string) =>
           m === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
+
+        const baseLaneTimeoutMs =
+          buf.length > 1_000_000
+            ? Math.min(45000, 12000 + Math.ceil(buf.length / 250000) * 2000)
+            : 3400;
 
         const lanes: Array<{ model: string; thinking: ThinkingLevel; timeoutMs: number; delayMs: number }> = [
           {
             model: primaryModel,
             thinking: thinkingForVoiceModel(primaryModel),
-            timeoutMs: 3600,
+            timeoutMs: baseLaneTimeoutMs,
             delayMs: 0,
           },
         ];
@@ -4803,8 +4820,8 @@ AI: <сразу твой короткий (1–3 предложения), жив
           lanes.push({
             model: secondaryModel,
             thinking: thinkingForVoiceModel(secondaryModel),
-            timeoutMs: 3800,
-            delayMs: primaryModel === 'gemini-3.5-flash-lite' ? 950 : 500,
+            timeoutMs: baseLaneTimeoutMs + 400,
+            delayMs: primaryModel === 'gemini-3.1-flash-lite' ? 450 : 380,
           });
         }
 
@@ -5018,13 +5035,19 @@ AI: <сразу твой короткий (1–3 предложения), жив
 
           rawBuf += chunkText;
           const trimmedUpper = rawBuf.trim().toUpperCase();
-          if (trimmedUpper.includes('[NO_SPEECH]') || /^\[?(ТИШИНА|SILENCE)\]?$/i.test(rawBuf.trim())) {
+          if (
+            trimmedUpper.includes('[NO_SPEECH]') ||
+            /^\[?(ТИШИНА|SILENCE)\]?$/i.test(rawBuf.trim()) ||
+            /^<NOISE>$/i.test(rawBuf.trim())
+          ) {
             sentNoSpeech = true;
             writeEvent({ noSpeech: true });
             return;
           }
 
-          const aiDelimMatch = rawBuf.match(/(?:^|\r?\n+)\s*AI:\s*/i);
+          const aiDelimMatch =
+            rawBuf.match(/(?:^|\r?\n+)\s*AI:\s*/i) ||
+            rawBuf.match(/(?:^|(?<!Codex)\s+)AI:\s*/);
           if (aiDelimMatch && aiDelimMatch.index !== undefined) {
             const beforeAi = rawBuf.slice(0, aiDelimMatch.index);
             const cleanedTr = stripUserPunct(beforeAi.replace(/^\s*USER:\s*/i, ''));
@@ -5131,6 +5154,14 @@ AI: <сразу твой короткий (1–3 предложения), жив
           typeof err === 'object' && err !== null && 'message' in err
             ? String((err as { message?: unknown }).message || '')
             : '';
+        if (rawMsg.includes('NOISE_TOKEN_FILTERED') || rawMsg.includes('EMPTY_VOICE_TURN')) {
+          writeEvent({ noSpeech: true });
+          if (!res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+          return;
+        }
         const isRateLimit = rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED');
         const userErr = isRateLimit
           ? isDailyQuotaMessage(rawMsg)
@@ -5200,7 +5231,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
     return Buffer.concat([header, audioBytes]);
   }
 
-  app.post('/api/tts', voiceLimiter, async (req: Request, res: Response) => {
+  app.post('/api/tts', ttsLimiter, async (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
       res.status(503).json({
         code: 'SERVER_PAUSED',
@@ -5357,10 +5388,14 @@ AI: <сразу твой короткий (1–3 предложения), жив
       let wavBuffer: Buffer | null = null;
       let streamedDone = false;
       let lastErr: unknown = null;
+      let skippedDailyCount = 0;
 
       outerLoop: for (const model of candidateModels) {
         if (abortController.signal.aborted) break;
-        if (isModelDailyExhausted(model)) continue;
+        if (isModelDailyExhausted(model)) {
+          skippedDailyCount += 1;
+          continue;
+        }
 
         for (const apiVersion of candidateVersions) {
           if (abortController.signal.aborted) break outerLoop;
@@ -5454,6 +5489,9 @@ AI: <сразу твой короткий (1–3 предложения), жив
       }
 
       if (!wavBuffer || wavBuffer.length <= 44) {
+        if (!lastErr && skippedDailyCount > 0) {
+          throw new Error('429 RESOURCE_EXHAUSTED per day');
+        }
         throw lastErr ?? new Error('TTS_EMPTY_AUDIO');
       }
 
@@ -5564,16 +5602,16 @@ AI: <сразу твой короткий (1–3 предложения), жив
     const existingIds = new Set(existingList.map((m) => m.id));
     const validCategories = new Set(['profile', 'preference', 'project', 'fact', 'other']);
 
-    const ai = getGeminiClient(apiKey);
+    const ai = getGeminiClientWithVersion(apiKey, 'v1beta');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6500);
 
     const candidateModel =
-      !isModelInCooldown('gemini-3.1-flash-lite') && !isModelOverloaded('gemini-3.1-flash-lite')
-        ? 'gemini-3.1-flash-lite'
-        : !isModelInCooldown('gemini-4-hydrogen') && !isModelOverloaded('gemini-4-hydrogen')
-          ? 'gemini-4-hydrogen'
-          : 'gemini-3.1-flash-lite';
+      !isModelInCooldown('gemini-3.5-flash-lite') && !isModelOverloaded('gemini-3.5-flash-lite')
+        ? 'gemini-3.5-flash-lite'
+        : !isModelInCooldown('gemini-3.1-flash-lite') && !isModelOverloaded('gemini-3.1-flash-lite')
+          ? 'gemini-3.1-flash-lite'
+          : 'gemini-4-hydrogen';
 
     try {
 
@@ -5725,10 +5763,14 @@ AI: <сразу твой короткий (1–3 предложения), жив
     }
     const lower = decodedPath.replace(/\\/g, '/').toLowerCase();
     const normalized = path.posix.normalize(lower);
-    const isViteImport = req.query.import !== undefined;
+    const isViteDevImport =
+      process.env.NODE_ENV !== 'production' && req.query.import !== undefined;
+    const isHiddenDotPath =
+      normalized.startsWith('/.') && !normalized.startsWith('/.well-known/');
 
     if (
       lower.includes('\0') ||
+      isHiddenDotPath ||
       normalized === '/.data' ||
       normalized.startsWith('/.data/') ||
       normalized === '/server.ts' ||
@@ -5751,7 +5793,8 @@ AI: <сразу твой короткий (1–3 предложения), жив
       normalized === '/walkthrough.md' ||
       normalized === '/draft_firestore.rules' ||
       normalized === '/metadata.json' ||
-      (normalized === '/firebase-applet-config.json' && !isViteImport)
+      normalized === '/npm-debug.log' ||
+      (normalized === '/firebase-applet-config.json' && !isViteDevImport)
     ) {
       res.status(403).json({ error: 'Доступ запрещён.' });
       return;
