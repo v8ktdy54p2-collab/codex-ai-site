@@ -177,3 +177,123 @@ export type {
   AiCharacterProfileId,
   AiCharacterTraits,
 } from '../constants/aiCharacter';
+
+export type AgentDevicePlatform = 'macos' | 'windows' | 'linux' | 'ios' | 'android';
+
+export interface AgentDeviceCapabilities {
+  screenView: boolean;
+  mouseKeyboard: boolean;
+  appsControl: boolean;
+  browserAutomation: boolean;
+  fileSystem: boolean;
+  projectRepair: boolean;
+  mobileShortcuts: boolean;
+  mobileIntents: boolean;
+  mediaUploadAfterPermission: boolean;
+}
+
+export interface AgentPublicDevice {
+  id: string;
+  name: string;
+  platform: AgentDevicePlatform;
+  kind: 'computer' | 'phone';
+  capabilities: AgentDeviceCapabilities;
+  permissionsGranted: string[];
+  workspaceHint: string;
+  osVersion: string;
+  agentVersion: string;
+  pairedAt: number;
+  lastSeenAt: number;
+  online: boolean;
+  hasLiveFrame: boolean;
+  liveFrameUpdatedAt: number | null;
+  activeTaskId: string | null;
+}
+
+export interface AgentTaskStep {
+  id: string;
+  order: number;
+  title: string;
+  description: string;
+  actionType: string;
+  params: Record<string, unknown>;
+  riskLevel: 'low' | 'medium' | 'high_confirm';
+  requiresConfirmation: boolean;
+  confirmationReason?: string;
+  status:
+    | 'pending'
+    | 'awaiting_confirmation'
+    | 'queued'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'skipped'
+    | 'cancelled';
+  resultSummary?: string;
+  error?: string;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+export interface AgentTaskRecord {
+  id: string;
+  deviceId: string | null;
+  deviceName: string;
+  command: string;
+  summary: string;
+  status:
+    | 'planning'
+    | 'ready'
+    | 'running'
+    | 'paused'
+    | 'awaiting_confirmation'
+    | 'completed'
+    | 'failed'
+    | 'stopped';
+  steps: AgentTaskStep[];
+  currentStepIndex: number;
+  emergencyStop: boolean;
+  report?: string;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
+export interface AgentChatMessage {
+  id: string;
+  role: 'developer' | 'agent' | 'system';
+  content: string;
+  timestamp: number;
+  taskId?: string;
+}
+
+export interface AgentAuditEntry {
+  id: string;
+  timestamp: number;
+  level: 'info' | 'warning' | 'error' | 'action';
+  category: 'auth' | 'device' | 'task' | 'step' | 'confirm' | 'stop' | 'mobile';
+  deviceId?: string;
+  taskId?: string;
+  message: string;
+  details?: string;
+}
+
+export interface AgentPendingConfirmation {
+  taskId: string;
+  taskCommand: string;
+  deviceName: string;
+  step: AgentTaskStep;
+}
+
+export interface AgentSnapshot {
+  devices: AgentPublicDevice[];
+  tasks: AgentTaskRecord[];
+  chat: AgentChatMessage[];
+  auditLog: AgentAuditEntry[];
+  pendingConfirmations: AgentPendingConfirmation[];
+  serverTime: number;
+  geminiConfigured?: boolean;
+  groqConfigured?: boolean;
+}
+

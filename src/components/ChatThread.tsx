@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -28,7 +28,10 @@ import {
   FilePreviewModal,
   GeneratedFileCard,
 } from './GeneratedFileCard';
-import { MarkdownMessage } from './MarkdownMessage';
+
+const loadMarkdownMessage = () =>
+  import('./MarkdownMessage').then((mod) => ({ default: mod.MarkdownMessage }));
+const MarkdownMessage = lazy(loadMarkdownMessage);
 
 const SMOOTH_EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -324,10 +327,18 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
                   </div>
                 )}
               >
-                <MarkdownMessage
-                  content={msg.content}
-                  isStreaming={currentlyStreaming && !msg.fileStatus}
-                />
+                <Suspense
+                  fallback={
+                    <div className="codex-chat-text whitespace-pre-wrap text-[var(--cx-text)] break-words">
+                      {msg.content}
+                    </div>
+                  }
+                >
+                  <MarkdownMessage
+                    content={msg.content}
+                    isStreaming={currentlyStreaming && !msg.fileStatus}
+                  />
+                </Suspense>
               </ErrorBoundary>
             )}
 
@@ -460,6 +471,23 @@ export function ChatThread({
   const [editDraft, setEditDraft] = useState('');
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [ttsErrorMsgId, setTtsErrorMsgId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(() => {
+        void loadMarkdownMessage();
+      }, { timeout: 1500 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(() => {
+      void loadMarkdownMessage();
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, []);
   const [ttsErrorText, setTtsErrorText] = useState<string | null>(null);
   const [previewFile, setPreviewFile] = useState<GeneratedFileMetadata | null>(null);
 
@@ -872,7 +900,9 @@ export function ChatThread({
           </motion.button>
         )}
       </AnimatePresence>
-      <FilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
+      {previewFile && (
+        <FilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
+      )}
     </div>
   );
 }

@@ -24,14 +24,17 @@ import {
   finishGlobalVoiceSessionLock,
   getMicAudioContext,
   getVoiceOutputLevel,
+  isBrowserSpeechSupported,
   pickVoiceRecorderMimeType,
   playTtsStreamResponse,
+  speakTextWithBrowserVoice,
   startGlobalVoiceSessionLock,
   startTtsStreamFetch,
   stopAllTtsPlayback,
   stopTtsNodesKeepingVoiceLock,
   suspendMicAudioContext,
   unlockVoiceAudioOutput,
+  warmupBrowserVoices,
   type PcmWavCollector,
   type TtsPlaybackTimeline,
 } from '../utils/voiceAudio';
@@ -145,6 +148,7 @@ export function VoiceModeOverlay({
   const micMutedRef = useRef<boolean>(false);
   const pauseModeRef = useRef<VoicePauseMode>(pauseMode);
   pauseModeRef.current = pauseMode;
+  const browserVoiceSupported = useMemo(() => isBrowserSpeechSupported(), []);
 
   const cyclePauseMode = useCallback(() => {
     setPauseMode((prev) => {
@@ -812,17 +816,7 @@ export function VoiceModeOverlay({
                 continue;
               }
 
-              const prefetched =
-                prefetchedIndex === cursor ? await prefetchedStreamPromise : null;
-              const currentStreamPromise = prefetched
-                ? Promise.resolve(prefetched)
-                : startTtsStreamFetch(
-                    pendingSentenceTexts[cursor],
-                    voiceName,
-                    abortController.signal,
-                  );
-
-              startPrefetchIfReady(cursor + 1);
+              const chunkText = pendingSentenceTexts[cursor];
 
               const handleAudioStarted = () => {
                 if (
@@ -847,6 +841,18 @@ export function VoiceModeOverlay({
                 startPrefetchIfReady(cursor + 1);
               };
 
+              const prefetched =
+                prefetchedIndex === cursor ? await prefetchedStreamPromise : null;
+              const currentStreamPromise = prefetched
+                ? Promise.resolve(prefetched)
+                : startTtsStreamFetch(
+                    chunkText,
+                    voiceName,
+                    abortController.signal,
+                  );
+
+              startPrefetchIfReady(cursor + 1);
+
               try {
                 await playTtsStreamResponse(currentStreamPromise, {
                   playbackId: 'voice-mode',
@@ -863,44 +869,51 @@ export function VoiceModeOverlay({
                 ) {
                   return;
                 }
-                const errMsg = ttsErr instanceof Error ? ttsErr.message : '';
-                const isQuotaOrBlock = /лимит|запрещ|ключ|остановлено|заблокировал/i.test(errMsg);
-                if (!isQuotaOrBlock) {
+                // Повторная попытка тем же самым голосом (сервер сам переключится между резервными пулами Gemini)
+                let recoveredWithSameVoice = false;
+                try {
+                  await new Promise<void>((resolve) => window.setTimeout(resolve, 350));
+                  if (abortController.signal.aborted) return;
+                  const retryPromise = startTtsStreamFetch(
+                    chunkText,
+                    voiceName,
+                    abortController.signal,
+                  );
+                  await playTtsStreamResponse(retryPromise, {
+                    playbackId: 'voice-mode',
+                    signal: abortController.signal,
+                    keepPlayingIdOnFinish: true,
+                    preserveScheduledOnStart: cursor > 0,
+                    timeline: turnTimeline,
+                    onAudioStart: handleAudioStarted,
+                  });
+                  recoveredWithSameVoice = true;
+                } catch (retryErr: unknown) {
+                  if (
+                    abortController.signal.aborted ||
+                    (retryErr instanceof Error && retryErr.name === 'AbortError')
+                  ) {
+                    return;
+                  }
+                }
+
+                if (!recoveredWithSameVoice && browserVoiceSupported) {
                   try {
-                    const retryPromise = startTtsStreamFetch(
-                      pendingSentenceTexts[cursor],
-                      voiceName,
-                      abortController.signal,
-                    );
-                    await playTtsStreamResponse(retryPromise, {
+                    await speakTextWithBrowserVoice(chunkText, {
                       playbackId: 'voice-mode',
                       signal: abortController.signal,
                       keepPlayingIdOnFinish: true,
-                      preserveScheduledOnStart: cursor > 0,
-                      timeline: turnTimeline,
                       onAudioStart: handleAudioStarted,
                     });
-                    cursor += 1;
-                    continue;
-                  } catch (retryErr: unknown) {
+                  } catch (localErr: unknown) {
                     if (
                       abortController.signal.aborted ||
-                      (retryErr instanceof Error && retryErr.name === 'AbortError')
+                      (localErr instanceof Error && localErr.name === 'AbortError')
                     ) {
                       return;
                     }
-                    setNonFatalNotice(
-                      retryErr instanceof Error
-                        ? retryErr.message
-                        : 'Не удалось озвучить часть ответа.',
-                    );
-                    if (isQuotaOrBlock) return;
-                    cursor += 1;
-                    continue;
                   }
                 }
-                setNonFatalNotice(errMsg || 'Не удалось озвучить ответ.');
-                return;
               }
 
               cursor += 1;
@@ -1284,18 +1297,7 @@ export function VoiceModeOverlay({
               continue;
             }
 
-            const prefetched =
-              prefetchedIndex === cursor ? await prefetchedStreamPromise : null;
-            const currentStreamPromise = prefetched
-              ? Promise.resolve(prefetched)
-              : startTtsStreamFetch(
-                  pendingSentenceTexts[cursor],
-                  voiceName,
-                  abortController.signal,
-                );
-
-            // Предзагрузка следующего предложения, пока текущее стримится и звучит
-            startPrefetchIfReady(cursor + 1);
+            const chunkText = pendingSentenceTexts[cursor];
 
             const handleAudioStarted = () => {
               if (
@@ -1320,6 +1322,19 @@ export function VoiceModeOverlay({
               startPrefetchIfReady(cursor + 1);
             };
 
+            const prefetched =
+              prefetchedIndex === cursor ? await prefetchedStreamPromise : null;
+            const currentStreamPromise = prefetched
+              ? Promise.resolve(prefetched)
+              : startTtsStreamFetch(
+                  chunkText,
+                  voiceName,
+                  abortController.signal,
+                );
+
+            // Предзагрузка следующего предложения, пока текущее стримится и звучит
+            startPrefetchIfReady(cursor + 1);
+
             try {
               await playTtsStreamResponse(currentStreamPromise, {
                 playbackId: 'voice-mode',
@@ -1336,42 +1351,50 @@ export function VoiceModeOverlay({
               ) {
                 return;
               }
-              const errMsg = ttsErr instanceof Error ? ttsErr.message : '';
-              const isQuotaOrBlock = /лимит|запрещ|ключ|остановлено|заблокировал/i.test(errMsg);
-              if (!isQuotaOrBlock) {
-                try {
-                  const retryPromise = startTtsStreamFetch(
-                    pendingSentenceTexts[cursor],
-                    voiceName,
-                    abortController.signal,
-                  );
-                  await playTtsStreamResponse(retryPromise, {
-                    playbackId: 'voice-mode',
-                    signal: abortController.signal,
-                    keepPlayingIdOnFinish: true,
-                    preserveScheduledOnStart: cursor > 0,
-                    timeline: turnTimeline,
-                    onAudioStart: handleAudioStarted,
-                  });
-                  cursor += 1;
-                  continue;
-                } catch (retryErr: unknown) {
-                  if (
-                    abortController.signal.aborted ||
-                    (retryErr instanceof Error && retryErr.name === 'AbortError')
-                  ) {
-                    return;
-                  }
-                  const finalMsg =
-                    retryErr instanceof Error
-                      ? retryErr.message
-                      : 'Не удалось озвучить ответ.';
-                  setNonFatalNotice(finalMsg);
+              let recoveredWithSameVoice = false;
+              try {
+                await new Promise<void>((resolve) => window.setTimeout(resolve, 350));
+                if (abortController.signal.aborted) return;
+                const retryPromise = startTtsStreamFetch(
+                  chunkText,
+                  voiceName,
+                  abortController.signal,
+                );
+                await playTtsStreamResponse(retryPromise, {
+                  playbackId: 'voice-mode',
+                  signal: abortController.signal,
+                  keepPlayingIdOnFinish: true,
+                  preserveScheduledOnStart: cursor > 0,
+                  timeline: turnTimeline,
+                  onAudioStart: handleAudioStarted,
+                });
+                recoveredWithSameVoice = true;
+              } catch (retryErr: unknown) {
+                if (
+                  abortController.signal.aborted ||
+                  (retryErr instanceof Error && retryErr.name === 'AbortError')
+                ) {
                   return;
                 }
               }
-              setNonFatalNotice(errMsg || 'Не удалось озвучить ответ.');
-              return;
+
+              if (!recoveredWithSameVoice && browserVoiceSupported) {
+                try {
+                  await speakTextWithBrowserVoice(chunkText, {
+                    playbackId: 'voice-mode',
+                    signal: abortController.signal,
+                    keepPlayingIdOnFinish: true,
+                    onAudioStart: handleAudioStarted,
+                  });
+                } catch (localErr: unknown) {
+                  if (
+                    abortController.signal.aborted ||
+                    (localErr instanceof Error && localErr.name === 'AbortError')
+                  ) {
+                    return;
+                  }
+                }
+              }
             }
 
             cursor += 1;
@@ -2065,6 +2088,7 @@ export function VoiceModeOverlay({
     sessionGenRef.current += 1;
     micMutedRef.current = false;
     setMicMuted(false);
+    warmupBrowserVoices();
     globalLockGenRef.current = startGlobalVoiceSessionLock();
     setErrorText(null);
     setNonFatalNotice(null);

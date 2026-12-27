@@ -200,7 +200,11 @@ export const MarkdownMessage = memo(function MarkdownMessage({
         isStreaming ? 'codex-streaming-cursor' : ''
       }`}
     >
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        components={MARKDOWN_COMPONENTS}
+        urlTransform={(url) => (isSafeHref(url) ? url : '')}
+      >
         {content}
       </ReactMarkdown>
     </div>

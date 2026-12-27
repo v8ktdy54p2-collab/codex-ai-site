@@ -4,7 +4,7 @@ import { restoreFirebaseAuthSessionFromIndexedDb } from './utils/localPersistenc
 import './index.css';
 
 async function bootstrap(): Promise<void> {
-  await restoreFirebaseAuthSessionFromIndexedDb(4500);
+  await restoreFirebaseAuthSessionFromIndexedDb(2200);
   const { default: App } = await import('./App.tsx');
   createRoot(document.getElementById('root')!).render(
     <ErrorBoundary>

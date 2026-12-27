@@ -21,7 +21,7 @@ const SAFE_FILE_ID_REGEX = /^gf_[a-zA-Z0-9_-]{8,64}$/;
 
 function ensureStorageDir(): void {
   if (!fs.existsSync(GENERATED_FILES_DIR)) {
-    fs.mkdirSync(GENERATED_FILES_DIR, { recursive: true });
+    fs.mkdirSync(GENERATED_FILES_DIR, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -293,8 +293,12 @@ export function canAccessGeneratedFile(
   if (access.verifiedUid && record.ownerUid && access.verifiedUid === record.ownerUid) {
     return true;
   }
-  if (access.visitorSid && record.visitorSid && access.visitorSid === record.visitorSid) {
-    return true;
+  if (access.visitorSid && record.visitorSid) {
+    const a = Buffer.from(access.visitorSid);
+    const b = Buffer.from(record.visitorSid);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return true;
+    }
   }
   return false;
 }

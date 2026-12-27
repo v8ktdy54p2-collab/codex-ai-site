@@ -95,6 +95,32 @@ export function cleanTextForSpeech(rawText: string): string {
     .trim();
 }
 
+export type VoiceTtsEngine = 'auto' | 'browser';
+
+export class TtsApiError extends Error {
+  code?: string;
+  status?: number;
+  fallback?: string;
+
+  constructor(message: string, meta?: { code?: string; status?: number; fallback?: string }) {
+    super(message);
+    this.name = 'TtsApiError';
+    this.code = meta?.code;
+    this.status = meta?.status;
+    this.fallback = meta?.fallback;
+  }
+}
+
+export function isTtsQuotaError(err: unknown): boolean {
+  if (err instanceof TtsApiError) {
+    if (err.code === 'TTS_DAILY_LIMIT' || err.code === 'RATE_LIMIT' || err.status === 429) {
+      return true;
+    }
+  }
+  const msg = err instanceof Error ? err.message : '';
+  return /лимит|429|RESOURCE_EXHAUSTED|перегружен|квот/i.test(msg);
+}
+
 export function extractSpeakableChunks(
   fullRawText: string,
   consumedRawLen: number,
@@ -119,15 +145,65 @@ export function extractSpeakableChunks(
   const boundaryRe = /([.!?…]+(?:\s+|$)|\n{2,})/g;
   let match: RegExpExecArray | null;
 
+  // Группируем последующие короткие предложения (до ~200 символов), чтобы тратить меньше запросов TTS в сутки,
+  // при этом самую первую фразу отдаём мгновенно для минимальной задержки старта речи.
+  let pendingGroup = '';
+  let pendingGroupStart = 0;
+  let pendingGroupEnd = 0;
+  const maxMergedChunkLen = 200;
+
+  const flushPendingGroup = () => {
+    if (pendingGroup) {
+      chunks.push(pendingGroup);
+      cursor = pendingGroupEnd;
+      pendingGroup = '';
+    }
+  };
+
   while ((match = boundaryRe.exec(sliceForScan)) !== null) {
     const endIdx = match.index + match[0].length;
-    const candidateRaw = sliceForScan.slice(cursor, endIdx);
+    const isFirstChunkEver = consumedRawLen === 0 && chunks.length === 0 && !pendingGroup;
+    const segStart = pendingGroup ? pendingGroupEnd : cursor;
+    const candidateRaw = sliceForScan.slice(segStart, endIdx);
     const cleaned = cleanTextForSpeech(candidateRaw);
-    const minLen = consumedRawLen === 0 && chunks.length === 0 ? 4 : 14;
-    if (cleaned.length >= minLen || isFinal) {
-      if (cleaned) chunks.push(cleaned);
-      cursor = endIdx;
+    const isParagraphBreak = /\n{2,}/.test(match[0]);
+
+    if (isFirstChunkEver) {
+      if (cleaned.length >= 4 || isFinal) {
+        if (cleaned) chunks.push(cleaned);
+        cursor = endIdx;
+      }
+      continue;
     }
+
+    if (!cleaned) {
+      if (isFinal) {
+        cursor = endIdx;
+      }
+      continue;
+    }
+
+    if (!pendingGroup) {
+      pendingGroup = cleaned;
+      pendingGroupStart = segStart;
+      pendingGroupEnd = endIdx;
+    } else if (pendingGroup.length + 1 + cleaned.length <= maxMergedChunkLen && !isParagraphBreak) {
+      pendingGroup = `${pendingGroup} ${cleaned}`;
+      pendingGroupEnd = endIdx;
+    } else {
+      flushPendingGroup();
+      pendingGroup = cleaned;
+      pendingGroupStart = segStart;
+      pendingGroupEnd = endIdx;
+    }
+
+    if (isParagraphBreak || pendingGroup.length >= maxMergedChunkLen - 40 || isFinal) {
+      flushPendingGroup();
+    }
+  }
+
+  if (pendingGroup && (isFinal || safeSearchLimit - pendingGroupStart >= maxMergedChunkLen)) {
+    flushPendingGroup();
   }
 
   // Для самой первой фразы в голосовом диалоге начинаем озвучку на первой же естественной паузе
@@ -151,14 +227,14 @@ export function extractSpeakableChunks(
   }
 
   // Если пришло слишком много текста без точки — режем мягко по запятой/переводу строки
-  if (!isFinal && safeSearchLimit - cursor > 135) {
+  if (!isFinal && safeSearchLimit - cursor > 195) {
     const sub = sliceForScan.slice(cursor);
     const softIdx = Math.max(
-      sub.lastIndexOf(', ', 125),
-      sub.lastIndexOf('; ', 125),
-      sub.lastIndexOf('\n', 125),
+      sub.lastIndexOf(', ', 185),
+      sub.lastIndexOf('; ', 185),
+      sub.lastIndexOf('\n', 185),
     );
-    if (softIdx >= 40) {
+    if (softIdx >= 55) {
       const candidateRaw = sub.slice(0, softIdx + 1);
       const cleaned = cleanTextForSpeech(candidateRaw);
       if (cleaned) chunks.push(cleaned);
@@ -202,6 +278,322 @@ let activeHtmlObjectUrl: string | null = null;
 let activeAbortController: AbortController | null = null;
 let activePlayingId: string | null = null;
 let playbackGeneration = 0;
+let activeBrowserSpeechCancel: (() => void) | null = null;
+
+export function isBrowserSpeechSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    typeof SpeechSynthesisUtterance !== 'undefined'
+  );
+}
+
+export function warmupBrowserVoices(): void {
+  if (!isBrowserSpeechSupported()) return;
+  try {
+    window.speechSynthesis.getVoices();
+  } catch {
+    // ignore
+  }
+}
+
+export function pickBestRussianBrowserVoice(): SpeechSynthesisVoice | null {
+  if (!isBrowserSpeechSupported()) return null;
+  let voices: SpeechSynthesisVoice[] = [];
+  try {
+    voices = window.speechSynthesis.getVoices();
+  } catch {
+    return null;
+  }
+  if (!voices.length) return null;
+
+  let bestVoice: SpeechSynthesisVoice | null = null;
+  let bestScore = -1;
+
+  for (const v of voices) {
+    const lang = (v.lang || '').toLowerCase();
+    const name = (v.name || '').toLowerCase();
+    const isRu = lang === 'ru' || lang.startsWith('ru-') || lang.startsWith('ru_') || /russian|русск/.test(name);
+    if (!isRu) continue;
+
+    let score = 1;
+    if (lang === 'ru-ru' || lang === 'ru_ru') score += 10;
+    if (/google/.test(name)) score += 50;
+    if (/yandex|яндекс/.test(name)) score += 48;
+    if (/microsoft/.test(name) && /svetlana|dmitry|dariya|natural|online/.test(name)) score += 45;
+    if (/milena/.test(name)) score += /enhanced|premium/.test(name) ? 44 : 36;
+    if (/katya|yuri|alisa/.test(name)) score += 35;
+    if (/enhanced|premium|natural|neural|wavenet/.test(name)) score += 20;
+    if (v.localService) score += 2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestVoice = v;
+    }
+  }
+
+  return bestVoice;
+}
+
+export function stopBrowserSpeech(): void {
+  if (activeBrowserSpeechCancel) {
+    const cancel = activeBrowserSpeechCancel;
+    activeBrowserSpeechCancel = null;
+    try {
+      cancel();
+    } catch {
+      // ignore
+    }
+  }
+  if (isBrowserSpeechSupported()) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function splitTextForBrowserSpeech(text: string, maxLen = 200): string[] {
+  const cleaned = cleanTextForSpeech(text);
+  if (!cleaned) return [];
+  if (cleaned.length <= maxLen) return [cleaned];
+
+  const segments: string[] = [];
+  let remaining = cleaned;
+  while (remaining.length > maxLen) {
+    const windowSlice = remaining.slice(0, maxLen + 1);
+    let cut = Math.max(
+      windowSlice.lastIndexOf('. '),
+      windowSlice.lastIndexOf('! '),
+      windowSlice.lastIndexOf('? '),
+      windowSlice.lastIndexOf('… '),
+    );
+    if (cut < 45) {
+      cut = Math.max(
+        windowSlice.lastIndexOf(', '),
+        windowSlice.lastIndexOf('; '),
+        windowSlice.lastIndexOf(': '),
+        windowSlice.lastIndexOf(' — '),
+      );
+    }
+    if (cut < 35) {
+      cut = windowSlice.lastIndexOf(' ');
+    }
+    if (cut < 20) {
+      cut = maxLen - 1;
+    }
+    const piece = remaining.slice(0, cut + 1).trim();
+    if (piece) segments.push(piece);
+    remaining = remaining.slice(cut + 1).trim();
+  }
+  if (remaining) {
+    segments.push(remaining);
+  }
+  return segments;
+}
+
+export async function speakTextWithBrowserVoice(
+  text: string,
+  options: {
+    playbackId: string;
+    signal?: AbortSignal;
+    keepPlayingIdOnFinish?: boolean;
+    onAudioStart?: () => void;
+    rate?: number;
+    pitch?: number;
+  },
+): Promise<void> {
+  if (!isBrowserSpeechSupported()) {
+    throw new Error('Встроенная озвучка не поддерживается в этом браузере.');
+  }
+  if (options.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const segments = splitTextForBrowserSpeech(text);
+  if (!segments.length) return;
+
+  const genAtStart = playbackGeneration;
+  cleanupAudioNodesOnly();
+
+  if (activePlayingId !== options.playbackId) {
+    activePlayingId = options.playbackId;
+    notifyPlaybackListeners();
+  }
+
+  const clearIfOwner = () => {
+    if (
+      !options.keepPlayingIdOnFinish &&
+      playbackGeneration === genAtStart &&
+      activePlayingId === options.playbackId
+    ) {
+      activePlayingId = null;
+      notifyPlaybackListeners();
+    }
+  };
+
+  const caps = detectVoiceCapabilities();
+  const synth = window.speechSynthesis;
+  const preferredVoice = pickBestRussianBrowserVoice();
+  let startedNotified = false;
+  let cancelled = false;
+  let keepAliveTimer: number | null = null;
+  let chunkTimeoutTimer: number | null = null;
+  let startFallbackTimer: number | null = null;
+  let rejectCurrent: ((err: unknown) => void) | null = null;
+
+  const clearTimers = () => {
+    if (keepAliveTimer !== null) {
+      window.clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+    if (chunkTimeoutTimer !== null) {
+      window.clearTimeout(chunkTimeoutTimer);
+      chunkTimeoutTimer = null;
+    }
+    if (startFallbackTimer !== null) {
+      window.clearTimeout(startFallbackTimer);
+      startFallbackTimer = null;
+    }
+  };
+
+  const notifyStartedOnce = () => {
+    if (startedNotified || cancelled || options.signal?.aborted || playbackGeneration !== genAtStart) {
+      return;
+    }
+    startedNotified = true;
+    if (startFallbackTimer !== null) {
+      window.clearTimeout(startFallbackTimer);
+      startFallbackTimer = null;
+    }
+    options.onAudioStart?.();
+  };
+
+  const cancelAll = () => {
+    if (cancelled) return;
+    cancelled = true;
+    clearTimers();
+    try {
+      synth.cancel();
+    } catch {
+      // ignore
+    }
+    const r = rejectCurrent;
+    rejectCurrent = null;
+    r?.(new DOMException('Aborted', 'AbortError'));
+  };
+
+  const onAbort = () => cancelAll();
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+  activeBrowserSpeechCancel = cancelAll;
+
+  try {
+    // Предохраняемся от зависшей очереди в Chromium
+    try {
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+      }
+    } catch {
+      // ignore
+    }
+
+    // Обход ограничения ~15 сек на десктопном Chromium (на iOS/Android pause/resume не используем, чтобы не терять фразы)
+    if (!caps.isMobile) {
+      keepAliveTimer = window.setInterval(() => {
+        if (cancelled || options.signal?.aborted || playbackGeneration !== genAtStart) return;
+        try {
+          if (synth.speaking && !synth.paused) {
+            synth.pause();
+            synth.resume();
+          }
+        } catch {
+          // ignore
+        }
+      }, 8000);
+    }
+
+    startFallbackTimer = window.setTimeout(notifyStartedOnce, 280);
+
+    for (let i = 0; i < segments.length; i++) {
+      if (cancelled || options.signal?.aborted || playbackGeneration !== genAtStart) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const chunkText = segments[i];
+      await new Promise<void>((resolve, reject) => {
+        rejectCurrent = reject;
+        let settled = false;
+        const finish = (err?: unknown) => {
+          if (settled) return;
+          settled = true;
+          rejectCurrent = null;
+          if (chunkTimeoutTimer !== null) {
+            window.clearTimeout(chunkTimeoutTimer);
+            chunkTimeoutTimer = null;
+          }
+          if (err) {
+            reject(err);
+          } else {
+            resolve();
+          }
+        };
+
+        const utter = new SpeechSynthesisUtterance(chunkText);
+        utter.lang = preferredVoice?.lang || 'ru-RU';
+        if (preferredVoice) {
+          utter.voice = preferredVoice;
+        }
+        utter.rate = options.rate ?? 1.04;
+        utter.pitch = options.pitch ?? 1.0;
+        utter.volume = 1.0;
+
+        utter.onstart = () => {
+          notifyStartedOnce();
+        };
+        utter.onend = () => {
+          finish();
+        };
+        utter.onerror = (ev) => {
+          if (cancelled || options.signal?.aborted || playbackGeneration !== genAtStart) {
+            finish(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          const reason = (ev as SpeechSynthesisErrorEvent).error;
+          if (reason === 'canceled' || reason === 'interrupted') {
+            finish(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          // На единичных сбоях движка не обрываем разговор — просто переходим к следующей фразе
+          finish();
+        };
+
+        // Защита от редкого зависания системного движка речи без вызова onend
+        const maxWaitMs = Math.max(12000, chunkText.length * 165);
+        chunkTimeoutTimer = window.setTimeout(() => {
+          try {
+            synth.cancel();
+          } catch {
+            // ignore
+          }
+          finish();
+        }, maxWaitMs);
+
+        try {
+          synth.speak(utter);
+        } catch {
+          finish();
+        }
+      });
+    }
+  } finally {
+    if (activeBrowserSpeechCancel === cancelAll) {
+      activeBrowserSpeechCancel = null;
+    }
+    clearTimers();
+    options.signal?.removeEventListener('abort', onAbort);
+    clearIfOwner();
+  }
+}
 
 type PlaybackListener = (playingId: string | null) => void;
 
@@ -479,6 +871,7 @@ function cleanupAudioNodesOnly(): void {
     }
     activeHtmlObjectUrl = null;
   }
+  stopBrowserSpeech();
 }
 
 export function stopAllTtsPlayback(): void {
@@ -521,13 +914,17 @@ export async function fetchTtsWavBuffer(
 
   if (!res.ok) {
     let errText = 'Не удалось озвучить ответ.';
+    let code: string | undefined;
+    let fallback: string | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as { error?: string; code?: string; fallback?: string };
       if (data.error) errText = data.error;
+      code = data.code;
+      fallback = data.fallback;
     } catch {
       // ignore
     }
-    throw new Error(errText);
+    throw new TtsApiError(errText, { code, status: res.status, fallback });
   }
 
   const buf = await res.arrayBuffer();
@@ -579,16 +976,23 @@ export async function playTtsStreamResponse(
   if (options.signal?.aborted || playbackGeneration !== genAtStart) {
     throw new DOMException('Aborted', 'AbortError');
   }
+  if (!res) {
+    throw new TtsApiError('Не удалось подключиться к серверной озвучке.', { fallback: 'browser' });
+  }
 
   if (!res.ok) {
     let errText = 'Не удалось озвучить ответ.';
+    let code: string | undefined;
+    let fallback: string | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as { error?: string; code?: string; fallback?: string };
       if (data.error) errText = data.error;
+      code = data.code;
+      fallback = data.fallback;
     } catch {
       // ignore
     }
-    throw new Error(errText);
+    throw new TtsApiError(errText, { code, status: res.status, fallback });
   }
 
   const ctype = (res.headers.get('content-type') || '').toLowerCase();
@@ -1076,6 +1480,7 @@ export async function speakSingleText(
   id: string,
   text: string,
   voiceName: VoiceName,
+  options?: { engine?: VoiceTtsEngine },
 ): Promise<void> {
   stopAllTtsPlayback();
   const controller = new AbortController();
@@ -1086,11 +1491,22 @@ export async function speakSingleText(
   notifyPlaybackListeners();
 
   try {
-    await unlockVoiceAudioOutput();
     const cleaned = cleanTextForSpeech(text);
     if (!cleaned) {
       throw new Error('В сообщении нет текста для озвучивания.');
     }
+
+    const forceBrowser = options?.engine === 'browser';
+
+    if (forceBrowser && isBrowserSpeechSupported()) {
+      await speakTextWithBrowserVoice(cleaned, {
+        playbackId: id,
+        signal: controller.signal,
+      });
+      return;
+    }
+
+    await unlockVoiceAudioOutput();
 
     // Длинные ответы из обычного чата делим на части по ~900 символов, чтобы не превышать лимит TTS
     const segments: string[] = [];
@@ -1119,16 +1535,36 @@ export async function speakSingleText(
       const curPromise = nextStreamPromise!;
       nextStreamPromise =
         i + 1 < segments.length
-          ? startTtsStreamFetch(segments[i + 1], voiceName, controller.signal)
+          ? startTtsStreamFetch(segments[i + 1], voiceName, controller.signal).catch(() => null as unknown as Response)
           : null;
 
-      await playTtsStreamResponse(curPromise, {
-        playbackId: id,
-        signal: controller.signal,
-        keepPlayingIdOnFinish: i + 1 < segments.length,
-        preserveScheduledOnStart: i > 0,
-        timeline,
-      });
+      try {
+        await playTtsStreamResponse(curPromise, {
+          playbackId: id,
+          signal: controller.signal,
+          keepPlayingIdOnFinish: i + 1 < segments.length,
+          preserveScheduledOnStart: i > 0,
+          timeline,
+        });
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          playbackGeneration !== gen ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          throw err;
+        }
+        // Резервный тихий переход, только если все серверные пулы одновременно недоступны
+        if (isBrowserSpeechSupported()) {
+          const restText = segments.slice(i).join(' ');
+          await speakTextWithBrowserVoice(restText, {
+            playbackId: id,
+            signal: controller.signal,
+          });
+          return;
+        }
+        throw err;
+      }
     }
   } finally {
     if (activeAbortController === controller) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -14,11 +14,19 @@ import {
 } from 'lucide-react';
 import { ChatComposer } from './components/ChatComposer';
 import { ChatThread } from './components/ChatThread';
-import { ConsentModal, type ConsentStep } from './components/ConsentModal';
+import type { ConsentStep } from './components/ConsentModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
-import { VoiceModeOverlay } from './components/VoiceModeOverlay';
+
+const ConsentModal = lazy(() =>
+  import('./components/ConsentModal').then((mod) => ({ default: mod.ConsentModal })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((mod) => ({ default: mod.SettingsModal })),
+);
+const VoiceModeOverlay = lazy(() =>
+  import('./components/VoiceModeOverlay').then((mod) => ({ default: mod.VoiceModeOverlay })),
+);
 import {
   GEMINI_MODELS,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -1225,7 +1233,10 @@ export default function App() {
     if (isStreaming) {
       return;
     }
-    flushLocalStorage(conversations, activeId);
+    const timer = window.setTimeout(() => {
+      flushLocalStorage(conversations, activeId);
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [conversations, activeId, isStreaming, flushLocalStorage]);
 
   const isUnsafeToReloadPage = useCallback(() => {
@@ -3765,25 +3776,29 @@ export default function App() {
         </div>
       </main>
 
-      <SettingsModal
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        settings={settings}
-        onSaveSettings={handleSaveSettings}
-        onClearHistory={handleClearHistory}
-        geminiConfigured={geminiConfigured}
-        onRefreshHealth={refreshHealth}
-        memories={memories}
-        onAddMemory={handleAddMemory}
-        onDeleteMemory={handleDeleteMemory}
-        onClearMemories={handleClearMemories}
-        userRole={userRole}
-        getAuthToken={getAuthToken}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            isOpen={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            settings={settings}
+            onSaveSettings={handleSaveSettings}
+            onClearHistory={handleClearHistory}
+            geminiConfigured={geminiConfigured}
+            onRefreshHealth={refreshHealth}
+            memories={memories}
+            onAddMemory={handleAddMemory}
+            onDeleteMemory={handleDeleteMemory}
+            onClearMemories={handleClearMemories}
+            userRole={userRole}
+            getAuthToken={getAuthToken}
+          />
+        </Suspense>
+      )}
 
-      <ErrorBoundary
-        fallback={(reset) => (
-          voiceModeOpen ? (
+      {voiceModeOpen && (
+        <ErrorBoundary
+          fallback={(reset) => (
             <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[var(--cx-bg)] p-6 text-center text-[var(--cx-text)]">
               <div className="max-w-sm space-y-4 rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-card)] p-6 shadow-2xl">
                 <p className="text-sm text-[var(--cx-text-body)]">
@@ -3810,32 +3825,38 @@ export default function App() {
                 </div>
               </div>
             </div>
-          ) : null
-        )}
-      >
-        <VoiceModeOverlay
-          isOpen={voiceModeOpen}
-          onClose={() => setVoiceModeOpen(false)}
-          voiceName={normalizeVoiceName(settings.voiceName)}
-          voiceInputEnabled={settings.voiceInputEnabled !== false}
-          voiceOutputEnabled={settings.voiceOutputEnabled !== false}
-          messages={activeConversation?.messages ?? []}
-          activeModelName={currentModelOption.name}
-          onExecuteVoiceTurn={executeVoiceTurn}
-          onExecuteVoiceAudioTurn={executeVoiceAudioTurn}
-          onOpenVoiceSettings={() => setSettingsOpen(true)}
-        />
-      </ErrorBoundary>
+          )}
+        >
+          <Suspense fallback={null}>
+            <VoiceModeOverlay
+              isOpen={voiceModeOpen}
+              onClose={() => setVoiceModeOpen(false)}
+              voiceName={normalizeVoiceName(settings.voiceName)}
+              voiceInputEnabled={settings.voiceInputEnabled !== false}
+              voiceOutputEnabled={settings.voiceOutputEnabled !== false}
+              messages={activeConversation?.messages ?? []}
+              activeModelName={currentModelOption.name}
+              onExecuteVoiceTurn={executeVoiceTurn}
+              onExecuteVoiceAudioTurn={executeVoiceAudioTurn}
+              onOpenVoiceSettings={() => setSettingsOpen(true)}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
-      <ConsentModal
-        isOpen={consentModalOpen}
-        step={consentStep}
-        alreadyAccepted={consentAccepted}
-        onAcceptPrivacy={handleAcceptPrivacy}
-        onAcceptCookies={handleAcceptCookies}
-        onBackToPrivacy={() => setConsentStep('privacy')}
-        onClose={handleCloseConsentModal}
-      />
+      {consentModalOpen && (
+        <Suspense fallback={null}>
+          <ConsentModal
+            isOpen={consentModalOpen}
+            step={consentStep}
+            alreadyAccepted={consentAccepted}
+            onAcceptPrivacy={handleAcceptPrivacy}
+            onAcceptCookies={handleAcceptCookies}
+            onBackToPrivacy={() => setConsentStep('privacy')}
+            onClose={handleCloseConsentModal}
+          />
+        </Suspense>
+      )}
       </div>
     </MotionConfig>
   );

@@ -6,11 +6,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import dns from 'node:dns';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import multer from 'multer';
 import mammoth from 'mammoth';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Modality, ThinkingLevel, Type } from '@google/genai';
 import {
   canAccessGeneratedFile,
   createContentDisposition,
@@ -23,6 +24,15 @@ import {
   generateOrEditFiles,
   type PreviousFileRef,
 } from './server/fileGenerator.ts';
+import {
+  codexAgentHub,
+  redactSecrets,
+  type AgentDevicePlatform,
+  type AgentDeviceRecord,
+} from './server/codexAgent.ts';
+import {
+  buildDesktopCompanionScript,
+} from './server/codexAgentCompanion.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -138,7 +148,7 @@ function isRateLimitError(err: unknown): boolean {
 }
 
 function isDailyQuotaMessage(msg: string): boolean {
-  return /PerDay|GenerateRequestsPerDay|RequestsPerDay|daily/i.test(msg);
+  return /PerDay|per\s+day|GenerateRequestsPerDay|RequestsPerDay|daily/i.test(msg);
 }
 
 function markModelRateLimited(model: string, msg: string): void {
@@ -335,29 +345,45 @@ interface NewsFetchResult {
 }
 
 function isBlockedExternalHost(rawHostname: string): boolean {
-  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
-    host === 'metadata.google.internal'
+    host === 'metadata.google.internal' ||
+    host === 'metadata'
   ) {
     return true;
   }
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
+  // Block non-canonical numeric/hex/octal IPv4 literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) {
+    return true;
+  }
+  const ipv4Parts = host.split('.');
+  if (ipv4Parts.length >= 2 && ipv4Parts.length <= 4 && ipv4Parts.every((p) => /^(?:0x[0-9a-f]+|\d+)$/i.test(p))) {
+    if (ipv4Parts.length !== 4 || ipv4Parts.some((p) => /^0x/i.test(p) || (p.length > 1 && p.startsWith('0')))) {
+      return true;
+    }
+    const a = Number(ipv4Parts[0]);
+    const b = Number(ipv4Parts[1]);
+    const c = Number(ipv4Parts[2]);
+    const d = Number(ipv4Parts[3]);
     if (
+      [a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255) ||
       a === 0 ||
       a === 10 ||
       a === 127 ||
       (a === 100 && b >= 64 && b <= 127) ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 0 && c === 0) ||
+      (a === 192 && b === 0 && c === 2) ||
       (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113) ||
       a >= 224
     ) {
       return true;
@@ -367,16 +393,42 @@ function isBlockedExternalHost(rawHostname: string): boolean {
     if (
       host === '::1' ||
       host === '::' ||
-      host.startsWith('fe80:') ||
+      host === '0:0:0:0:0:0:0:1' ||
+      host === '0:0:0:0:0:0:0:0' ||
+      host.startsWith('fe8') ||
+      host.startsWith('fe9') ||
+      host.startsWith('fea') ||
+      host.startsWith('feb') ||
       host.startsWith('fc') ||
       host.startsWith('fd') ||
+      host.startsWith('ff') ||
       host.includes('::ffff:') ||
-      host.startsWith('64:ff9b:')
+      host.startsWith('64:ff9b:') ||
+      host.startsWith('2001:db8:')
     ) {
       return true;
     }
   }
   return false;
+}
+
+async function resolvesToBlockedIp(rawHostname: string): Promise<boolean> {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (isBlockedExternalHost(host)) return true;
+  // Direct IP literals already cleared above
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return false;
+  }
+  try {
+    const records = await Promise.race([
+      dns.promises.lookup(host, { all: true, verbatim: true }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('DNS_TIMEOUT')), 2500)),
+    ]);
+    if (!Array.isArray(records) || records.length === 0) return true;
+    return records.some((rec) => !rec?.address || isBlockedExternalHost(rec.address));
+  } catch {
+    return true;
+  }
 }
 
 async function fetchTextWithLimit(
@@ -387,7 +439,13 @@ async function fetchTextWithLimit(
 ): Promise<string | null> {
   let currentUrl = new URL(url);
   for (let hop = 0; hop <= 3; hop++) {
-    if (currentUrl.protocol !== 'https:' || isBlockedExternalHost(currentUrl.hostname)) {
+    if (
+      currentUrl.protocol !== 'https:' ||
+      Boolean(currentUrl.username) ||
+      Boolean(currentUrl.password) ||
+      (currentUrl.port && currentUrl.port !== '443') ||
+      (await resolvesToBlockedIp(currentUrl.hostname))
+    ) {
       return null;
     }
     const resp = await fetch(currentUrl.toString(), {
@@ -397,15 +455,42 @@ async function fetchTextWithLimit(
     });
     if (resp.status >= 300 && resp.status < 400) {
       const location = resp.headers.get('location');
+      await resp.body?.cancel().catch(() => {});
       if (!location || hop === 3) return null;
       currentUrl = new URL(location, currentUrl);
       continue;
     }
     if (!resp.ok) return null;
     const contentLength = Number(resp.headers.get('content-length') || '0');
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) return null;
-    const text = await resp.text();
-    return text.length > maxBytes ? text.slice(0, maxBytes) : text;
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
+    if (!resp.body) {
+      const text = await resp.text();
+      return text.length > maxBytes ? text.slice(0, maxBytes) : text;
+    }
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          const remaining = maxBytes - (totalBytes - value.byteLength);
+          if (remaining > 0) chunks.push(value.subarray(0, remaining));
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
   }
   return null;
 }
@@ -858,6 +943,12 @@ async function fetchWikipediaSources(
   }
 }
 
+const WEB_SEARCH_CACHE = new Map<
+  string,
+  { expiresAt: number; value: { sources: GroundingSourceItem[]; contextText: string } }
+>();
+const MAX_WEB_SEARCH_CACHE = 80;
+
 async function fetchMultiSiteSourcesFallback(
   rawQuery: string,
   parentSignal?: AbortSignal,
@@ -865,6 +956,13 @@ async function fetchMultiSiteSourcesFallback(
   const normalized = normalizeSearchQuery(rawQuery);
   const generalNews = isGeneralNewsQuery(rawQuery);
   if (!normalized && !generalNews) return { sources: [], contextText: '' };
+
+  const cacheKey = `${generalNews ? 'news' : 'q'}:${(normalized || rawQuery.trim().toLowerCase()).slice(0, 120)}`;
+  const nowTs = Date.now();
+  const cachedEntry = WEB_SEARCH_CACHE.get(cacheKey);
+  if (cachedEntry && cachedEntry.expiresAt > nowTs) {
+    return cachedEntry.value;
+  }
 
   const timeoutSignal = AbortSignal.timeout(1200);
   const signal = parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal;
@@ -955,7 +1053,14 @@ async function fetchMultiSiteSourcesFallback(
       ? `${header}\n${allSnippets.slice(0, 8).join('\n')}`
       : '';
 
-  return { sources: allSources.slice(0, 6), contextText };
+  const resultValue = { sources: allSources.slice(0, 6), contextText };
+  if (WEB_SEARCH_CACHE.size >= MAX_WEB_SEARCH_CACHE) {
+    const oldestKey = WEB_SEARCH_CACHE.keys().next().value;
+    if (oldestKey) WEB_SEARCH_CACHE.delete(oldestKey);
+  }
+  const ttlMs = freshIntent || hasSpecializedLive ? 60_000 : 300_000;
+  WEB_SEARCH_CACHE.set(cacheKey, { expiresAt: Date.now() + ttlMs, value: resultValue });
+  return resultValue;
 }
 
 function decodeFilename(rawName: string): string {
@@ -1147,23 +1252,45 @@ async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
 
+  const SAFE_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/;
+
+  const sanitizeHostHeader = (raw: string): string => {
+    const candidate = raw.trim().toLowerCase();
+    return SAFE_HOST_PATTERN.test(candidate) ? candidate : '';
+  };
+
+  const isInternalProxyHost = (host: string): boolean => {
+    const bare = host.split(':')[0];
+    return !bare || bare === 'localhost' || bare === '127.0.0.1' || bare === '0.0.0.0';
+  };
+
   const getRequestHost = (req: Request): string => {
-    const xfHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-    return (xfHost || String(req.headers.host || '')).toLowerCase();
+    const directHost = sanitizeHostHeader(String(req.headers.host || ''));
+    const xfRaw = String(req.headers['x-forwarded-host'] || '');
+    const xfParts = xfRaw.split(',').map((h) => sanitizeHostHeader(h)).filter(Boolean);
+    const xfHost = xfParts.length > 0 ? xfParts[xfParts.length - 1] : '';
+    if (directHost && !isInternalProxyHost(directHost)) {
+      return directHost;
+    }
+    if (xfHost) return xfHost;
+    return directHost;
   };
 
   const getAllowedAppHosts = (req: Request): Set<string> => {
     const hosts = new Set<string>();
-    const reqHost = getRequestHost(req);
-    if (reqHost) hosts.add(reqHost);
     const appUrlRaw = process.env.APP_URL?.trim();
     if (appUrlRaw) {
       try {
-        hosts.add(new URL(appUrlRaw).host.toLowerCase());
+        const appHost = sanitizeHostHeader(new URL(appUrlRaw).host);
+        if (appHost) hosts.add(appHost);
       } catch {
         // ignore invalid APP_URL
       }
     }
+    const directHost = sanitizeHostHeader(String(req.headers.host || ''));
+    if (directHost) hosts.add(directHost);
+    const reqHost = getRequestHost(req);
+    if (reqHost) hosts.add(reqHost);
     return hosts;
   };
 
@@ -1224,6 +1351,9 @@ async function startServer(): Promise<void> {
   const authCookieLimiter = createRateLimiter(60_000, 40, 'сессия');
   const presenceLimiter = createRateLimiter(60_000, 60, 'присутствие');
   const filesLimiter = createRateLimiter(60_000, 120, 'файлы');
+  const adminLimiter = createRateLimiter(60_000, 60, 'панель управления');
+  const agentBridgeLimiter = createRateLimiter(60_000, 150, 'агент-устройство');
+  const agentPairLimiter = createRateLimiter(60_000, 12, 'подключение устройства');
 
   const enforceSameOriginApi = (req: Request, res: Response, next: NextFunction): void => {
     const method = req.method.toUpperCase();
@@ -1281,8 +1411,14 @@ async function startServer(): Promise<void> {
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=(), microphone=(self)');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=(), microphone=(self), display-capture=(self)');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Content-Security-Policy', "object-src 'none'; base-uri 'self'; form-action 'self'");
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    }
     const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
     if (req.secure || xfProto.includes('https')) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -1312,7 +1448,7 @@ async function startServer(): Promise<void> {
       if (byteLen < 1024) {
         return origJson(body);
       }
-      zlib.gzip(serialized, { level: 6 }, (err, compressed) => {
+      zlib.gzip(serialized, { level: 4 }, (err, compressed) => {
         if (err || res.headersSent) {
           if (!res.headersSent) {
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -1333,6 +1469,7 @@ async function startServer(): Promise<void> {
 
   const sessionReadLimiter = createRateLimiter(60_000, 90, 'авторизация');
   app.use('/api', enforceSameOriginApi);
+  app.use('/api/agent-bridge/frame', express.json({ limit: '2.5mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   const serverControlState = {
@@ -1603,7 +1740,12 @@ async function startServer(): Promise<void> {
           return stored;
         }
       }
-      fs.mkdirSync(SESSION_SECRET_DIR, { recursive: true });
+      fs.mkdirSync(SESSION_SECRET_DIR, { recursive: true, mode: 0o700 });
+      try {
+        fs.chmodSync(SESSION_SECRET_DIR, 0o700);
+      } catch {
+        // ignore chmod failures on restricted filesystems
+      }
       const generated = crypto.randomBytes(32).toString('hex');
       fs.writeFileSync(SESSION_SECRET_FILE, generated, { encoding: 'utf8', mode: 0o600 });
       cachedRuntimeSessionSecret = generated;
@@ -1697,15 +1839,21 @@ async function startServer(): Promise<void> {
     }
   };
 
+  const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
   const parseCookies = (cookieHeader: string | undefined): Record<string, string> => {
-    const out: Record<string, string> = {};
-    if (!cookieHeader) return out;
+    const out = Object.create(null) as Record<string, string>;
+    if (!cookieHeader || cookieHeader.length > 16384) return out;
+    let count = 0;
     for (const part of cookieHeader.split(';')) {
+      if (count >= 64) break;
       const eq = part.indexOf('=');
       if (eq <= 0) continue;
       const k = part.slice(0, eq).trim();
+      if (!k || k.length > 128 || FORBIDDEN_OBJECT_KEYS.has(k)) continue;
       const v = part.slice(eq + 1).trim();
-      if (k) out[k] = v;
+      out[k] = v;
+      count += 1;
     }
     return out;
   };
@@ -1798,6 +1946,28 @@ async function startServer(): Promise<void> {
     const verified = await verifyFirebaseIdToken(tokenToVerify);
     if (!verified || verified.uid !== parsedUid) {
       res.status(401).json({ ok: false, error: 'Не удалось подтвердить сессию пользователя.' });
+      return;
+    }
+
+    try {
+      const parsedMeta = JSON.parse(value) as { email?: unknown; emailVerified?: unknown };
+      if (
+        typeof parsedMeta.email === 'string' &&
+        parsedMeta.email.trim().length > 0 &&
+        parsedMeta.email.trim().toLowerCase() !== verified.email
+      ) {
+        res.status(401).json({ ok: false, error: 'Данные сессии не совпадают с токеном.' });
+        return;
+      }
+      if (
+        typeof parsedMeta.emailVerified === 'boolean' &&
+        parsedMeta.emailVerified !== verified.emailVerified
+      ) {
+        res.status(401).json({ ok: false, error: 'Данные сессии не совпадают с токеном.' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ ok: false });
       return;
     }
 
@@ -1927,13 +2097,18 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    if (['html', 'xml', 'md', 'txt', 'csv', 'json'].includes(record.format)) {
+    if (record.format !== 'pdf' && record.format !== 'pdf_presentation') {
       res.setHeader(
         'Content-Security-Policy',
         "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
       );
     }
-    res.setHeader('Content-Type', record.mimeType);
+    const safeMimeType = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;\s*charset=[a-z0-9-]+)?$/i.test(
+      record.mimeType,
+    )
+      ? record.mimeType
+      : 'application/octet-stream';
+    res.setHeader('Content-Type', safeMimeType);
     res.setHeader('Content-Length', String(buf.length));
     res.setHeader('Content-Disposition', createContentDisposition(record.filename));
     res.send(buf);
@@ -2090,12 +2265,12 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/admin/server/status', requireDeveloper, (_req: Request, res: Response) => {
+  app.get('/api/admin/server/status', adminLimiter, requireDeveloper, (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(buildSafeServerStatus());
   });
 
-  app.post('/api/admin/server/action', requireDeveloper, async (req: Request, res: Response) => {
+  app.post('/api/admin/server/action', adminLimiter, requireDeveloper, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       action?: unknown;
@@ -2478,13 +2653,16 @@ async function startServer(): Promise<void> {
       recentActors.set(actorHash, { actorType, lastSeen: now });
     }
 
+    const MAX_TRACKED_HASHES = 50_000;
+    const MAX_DAILY_BUCKET = 20_000;
+    const MAX_DAILY_DAYS = 30;
     let changed = false;
     if (actorType === 'user') {
-      if (!registeredHashesSet.has(actorHash)) {
+      if (!registeredHashesSet.has(actorHash) && registeredHashesSet.size < MAX_TRACKED_HASHES) {
         registeredHashesSet.add(actorHash);
         changed = true;
       }
-    } else if (!guestHashesSet.has(actorHash)) {
+    } else if (!guestHashesSet.has(actorHash) && guestHashesSet.size < MAX_TRACKED_HASHES) {
       guestHashesSet.add(actorHash);
       changed = true;
     }
@@ -2492,10 +2670,17 @@ async function startServer(): Promise<void> {
     const dayKey = getMoscowDayKey(now);
     let daySet = dailyBucketsMap.get(dayKey);
     if (!daySet) {
+      if (dailyBucketsMap.size >= MAX_DAILY_DAYS) {
+        const sortedDays = Array.from(dailyBucketsMap.keys()).sort();
+        while (dailyBucketsMap.size >= MAX_DAILY_DAYS && sortedDays.length > 0) {
+          const oldest = sortedDays.shift();
+          if (oldest) dailyBucketsMap.delete(oldest);
+        }
+      }
       daySet = new Set<string>();
       dailyBucketsMap.set(dayKey, daySet);
     }
-    if (!daySet.has(actorHash)) {
+    if (!daySet.has(actorHash) && daySet.size < MAX_DAILY_BUCKET) {
       daySet.add(actorHash);
       changed = true;
     }
@@ -2519,7 +2704,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.get('/api/admin/analytics/users', requireDeveloper, (req: Request, res: Response) => {
+  app.get('/api/admin/analytics/users', adminLimiter, requireDeveloper, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const verifiedDev = res.locals.verifiedDeveloper as VerifiedFirebaseUser | undefined;
     if (verifiedDev?.uid) {
@@ -2808,7 +2993,7 @@ async function startServer(): Promise<void> {
     return blocks.join('\n\n');
   };
 
-  app.get('/api/admin/character', requireDeveloper, (_req: Request, res: Response) => {
+  app.get('/api/admin/character', adminLimiter, requireDeveloper, (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const baselineAvailable = ensureCharacterBaselineSnapshot();
     res.json({
@@ -2817,7 +3002,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.put('/api/admin/character', requireDeveloper, async (req: Request, res: Response) => {
+  app.put('/api/admin/character', adminLimiter, requireDeveloper, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const parsed = sanitizeCharacterConfigInput(req.body);
     if (!parsed) {
@@ -2838,7 +3023,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/admin/character/reset', requireDeveloper, async (_req: Request, res: Response) => {
+  app.post('/api/admin/character/reset', adminLimiter, requireDeveloper, async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
       if (!CHARACTER_BASELINE_FILE.startsWith(USAGE_DATA_DIR + path.sep)) {
@@ -2895,7 +3080,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/admin/character/preview', requireDeveloper, async (req: Request, res: Response) => {
+  app.post('/api/admin/character/preview', adminLimiter, requireDeveloper, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const apiKey = getConfiguredApiKey();
     if (!apiKey) {
@@ -3002,6 +3187,721 @@ async function startServer(): Promise<void> {
       });
     }
   });
+
+  // ── CODEX AGENT (developer-only control plane + authenticated device bridge) ──
+  const VALID_AGENT_PLATFORMS = new Set<AgentDevicePlatform>([
+    'macos',
+    'windows',
+    'linux',
+    'ios',
+    'android',
+  ]);
+
+  const AGENT_DEVICE_COOKIE = 'cdx_agent_dev';
+  const AGENT_DEVICE_COOKIE_MAX_AGE = 60 * 60 * 24 * 30; // 30 days
+
+  const setAgentDeviceCookie = (req: Request, res: Response, deviceId: string, deviceToken: string): void => {
+    const encrypted = encryptAuthCookiePayload({
+      key: AGENT_DEVICE_COOKIE,
+      value: JSON.stringify({ deviceId, deviceToken }),
+    });
+    if (!encrypted) return;
+    const https = isHttpsRequest(req);
+    const attrs = https
+      ? `Path=/api; Max-Age=${AGENT_DEVICE_COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=None; Partitioned`
+      : `Path=/api; Max-Age=${AGENT_DEVICE_COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax`;
+    res.append('Set-Cookie', `${AGENT_DEVICE_COOKIE}=${encrypted}; ${attrs}`);
+  };
+
+  const clearAgentDeviceCookie = (req: Request, res: Response): void => {
+    const https = isHttpsRequest(req);
+    const attrs = https
+      ? 'Path=/api; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned'
+      : 'Path=/api; Max-Age=0; HttpOnly; SameSite=Lax';
+    res.append('Set-Cookie', `${AGENT_DEVICE_COOKIE}=; ${attrs}`);
+  };
+
+  const readAgentDeviceFromCookie = (req: Request): { device: AgentDeviceRecord; deviceToken: string } | null => {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawCookie = cookies[AGENT_DEVICE_COOKIE];
+    if (!rawCookie) return null;
+    const decoded = decryptAuthCookiePayload(rawCookie);
+    if (!decoded || decoded.key !== AGENT_DEVICE_COOKIE) return null;
+    try {
+      const parsed = JSON.parse(decoded.value) as { deviceId?: unknown; deviceToken?: unknown };
+      if (typeof parsed.deviceId !== 'string' || typeof parsed.deviceToken !== 'string') return null;
+      const device = codexAgentHub.authenticateDevice(parsed.deviceToken);
+      if (!device || device.id !== parsed.deviceId) return null;
+      return { device, deviceToken: parsed.deviceToken };
+    } catch {
+      return null;
+    }
+  };
+
+  const requireAgentDevice = (req: Request, res: Response, next: NextFunction): void => {
+    res.setHeader('Cache-Control', 'no-store');
+    const headerToken = String(req.headers['x-codex-device-token'] || '').trim();
+    let device: AgentDeviceRecord | null = null;
+    if (headerToken) {
+      device = codexAgentHub.authenticateDevice(headerToken);
+    } else {
+      device = readAgentDeviceFromCookie(req)?.device ?? null;
+    }
+    if (!device) {
+      res.status(401).json({
+        code: 'DEVICE_UNAUTHORIZED',
+        error: 'Токен устройства недействителен или доступ был отозван разработчиком.',
+      });
+      return;
+    }
+    res.locals.agentDevice = device;
+    next();
+  };
+
+  app.get('/api/admin/agent/state', adminLimiter, requireDeveloper, (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...codexAgentHub.getSnapshot(),
+      geminiConfigured: Boolean(getConfiguredApiKey()),
+      groqConfigured: false,
+    });
+  });
+
+  app.get('/api/admin/agent/stream', adminLimiter, requireDeveloper, (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (event: string, data: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    writeEvent('snapshot', codexAgentHub.getSnapshot());
+    const unsubscribe = codexAgentHub.subscribe((event, data) => {
+      writeEvent(event, data);
+    });
+    const keepAlive = setInterval(() => {
+      if (!res.writableEnded) res.write(': ping\n\n');
+    }, 15_000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.get(
+    '/api/admin/agent/devices/:deviceId/frame',
+    adminLimiter,
+    requireDeveloper,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const deviceId = String(req.params.deviceId || '').trim();
+      if (!/^dev_[a-zA-Z0-9_-]{8,40}$/.test(deviceId)) {
+        res.status(400).json({ error: 'Некорректный ID устройства.' });
+        return;
+      }
+      const frame = codexAgentHub.getDeviceFrame(deviceId);
+      if (!frame) {
+        res.status(404).json({ error: 'Кадр экрана пока не поступал.' });
+        return;
+      }
+      res.json(frame);
+    },
+  );
+
+  app.post('/api/admin/agent/pair-code', adminLimiter, requireDeveloper, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      targetKind?: unknown;
+      targetPlatformHint?: unknown;
+      label?: unknown;
+    };
+    const rawPlat = typeof body.targetPlatformHint === 'string' ? body.targetPlatformHint.toLowerCase() : '';
+    if (body.targetKind === 'phone' || rawPlat === 'ios' || rawPlat === 'android') {
+      res.status(400).json({ error: 'CODEX AGENT доступен только на компьютере (macOS, Windows, Linux).' });
+      return;
+    }
+    const targetPlatformHint = VALID_AGENT_PLATFORMS.has(rawPlat as AgentDevicePlatform)
+      ? (rawPlat as AgentDevicePlatform)
+      : undefined;
+    const label = typeof body.label === 'string' ? body.label : undefined;
+
+    const pairing = codexAgentHub.createPairingCode({
+      targetKind: 'computer',
+      targetPlatformHint,
+      label,
+    });
+    res.json({ ok: true, pairing });
+  });
+
+  app.get('/api/admin/agent/this-device', adminLimiter, requireDeveloper, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cookies = parseCookies(req.headers.cookie);
+    const hasCookie = Boolean(cookies[AGENT_DEVICE_COOKIE]);
+    const restored = readAgentDeviceFromCookie(req);
+    if (!restored || restored.device.kind !== 'computer') {
+      if (hasCookie) clearAgentDeviceCookie(req, res);
+      res.json({ connected: false, device: null });
+      return;
+    }
+    setAgentDeviceCookie(req, res, restored.device.id, restored.deviceToken);
+    res.json({
+      connected: true,
+      device: codexAgentHub.toPublicDevice(restored.device),
+    });
+  });
+
+  app.post('/api/admin/agent/this-device/connect', adminLimiter, requireDeveloper, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      name?: unknown;
+      platform?: unknown;
+      osVersion?: unknown;
+      agentVersion?: unknown;
+      workspaceHint?: unknown;
+      capabilities?: unknown;
+      permissionsGranted?: unknown;
+    };
+    const rawPlat = typeof body.platform === 'string' ? body.platform.toLowerCase() : '';
+    if (rawPlat === 'ios' || rawPlat === 'android') {
+      res.status(400).json({ error: 'CODEX AGENT доступен только на компьютере (macOS, Windows, Linux).' });
+      return;
+    }
+    if (!VALID_AGENT_PLATFORMS.has(rawPlat as AgentDevicePlatform)) {
+      res.status(400).json({ error: 'Неподдерживаемая платформа устройства.' });
+      return;
+    }
+    const platform = rawPlat as AgentDevicePlatform;
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+    const capabilities =
+      body.capabilities && typeof body.capabilities === 'object'
+        ? (body.capabilities as Record<string, boolean>)
+        : undefined;
+    const permissionsGranted = Array.isArray(body.permissionsGranted)
+      ? body.permissionsGranted.filter((x): x is string => typeof x === 'string')
+      : undefined;
+    const osVersion = typeof body.osVersion === 'string' ? body.osVersion : undefined;
+    const agentVersion = typeof body.agentVersion === 'string' ? body.agentVersion : undefined;
+    const workspaceHint = typeof body.workspaceHint === 'string' ? body.workspaceHint : undefined;
+
+    const existing = readAgentDeviceFromCookie(req);
+    if (existing) {
+      const updated = codexAgentHub.updateDeviceSettings(existing.device.id, {
+        name: name || undefined,
+        capabilities,
+        permissionsGranted,
+        osVersion,
+        agentVersion,
+        workspaceHint,
+      });
+      if (updated) {
+        setAgentDeviceCookie(req, res, existing.device.id, existing.deviceToken);
+        res.json({ ok: true, device: updated, reused: true });
+        return;
+      }
+    }
+
+    const pairing = codexAgentHub.createPairingCode({
+      targetKind: platform === 'ios' || platform === 'android' ? 'phone' : 'computer',
+      targetPlatformHint: platform,
+      label: name || undefined,
+    });
+    const paired = codexAgentHub.pairDeviceWithCode({
+      code: pairing.code,
+      name: name || pairing.label,
+      platform,
+      osVersion,
+      agentVersion,
+      workspaceHint,
+      capabilities,
+      permissionsGranted,
+    });
+    if ('error' in paired) {
+      res.status(paired.status).json({ error: paired.error });
+      return;
+    }
+    setAgentDeviceCookie(req, res, paired.device.id, paired.deviceToken);
+    res.json({ ok: true, device: paired.device, reused: false });
+  });
+
+  app.post('/api/admin/agent/this-device/disconnect', adminLimiter, requireDeveloper, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const existing = readAgentDeviceFromCookie(req);
+    if (existing) {
+      codexAgentHub.revokeDevice(existing.device.id);
+    }
+    clearAgentDeviceCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  app.put(
+    '/api/admin/agent/devices/:deviceId/settings',
+    adminLimiter,
+    requireDeveloper,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const deviceId = String(req.params.deviceId || '').trim();
+      if (!/^dev_[a-zA-Z0-9_-]{8,40}$/.test(deviceId)) {
+        res.status(400).json({ error: 'Некорректный ID устройства.' });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        name?: unknown;
+        capabilities?: unknown;
+        permissionsGranted?: unknown;
+        workspaceHint?: unknown;
+      };
+      const updated = codexAgentHub.updateDeviceSettings(deviceId, {
+        name: typeof body.name === 'string' ? body.name : undefined,
+        capabilities:
+          body.capabilities && typeof body.capabilities === 'object'
+            ? (body.capabilities as Record<string, boolean>)
+            : undefined,
+        permissionsGranted: Array.isArray(body.permissionsGranted)
+          ? body.permissionsGranted.filter((x): x is string => typeof x === 'string')
+          : undefined,
+        workspaceHint: typeof body.workspaceHint === 'string' ? body.workspaceHint : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Устройство не найдено или отключено.' });
+        return;
+      }
+      res.json({ ok: true, device: updated });
+    },
+  );
+
+  app.delete(
+    '/api/admin/agent/devices/:deviceId',
+    adminLimiter,
+    requireDeveloper,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const deviceId = String(req.params.deviceId || '').trim();
+      if (!/^dev_[a-zA-Z0-9_-]{8,40}$/.test(deviceId)) {
+        res.status(400).json({ error: 'Некорректный ID устройства.' });
+        return;
+      }
+      const callerDevice = readAgentDeviceFromCookie(req);
+      const revoked = codexAgentHub.revokeDevice(deviceId);
+      if (!revoked) {
+        res.status(404).json({ error: 'Устройство не найдено.' });
+        return;
+      }
+      if (callerDevice?.device.id === deviceId) {
+        clearAgentDeviceCookie(req, res);
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.post('/api/admin/agent/tasks', adminLimiter, requireDeveloper, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      command?: unknown;
+      deviceId?: unknown;
+      autoStart?: unknown;
+    };
+    const command = typeof body.command === 'string' ? body.command.trim() : '';
+    if (!command || command.length > 2000) {
+      res.status(400).json({ error: 'Введите задачу для агента (до 2000 символов).' });
+      return;
+    }
+    const deviceId =
+      typeof body.deviceId === 'string' && /^dev_[a-zA-Z0-9_-]{8,40}$/.test(body.deviceId.trim())
+        ? body.deviceId.trim()
+        : null;
+    const apiKey = getConfiguredApiKey();
+    const ai = apiKey ? getGeminiClient(apiKey) : null;
+
+    const task = await codexAgentHub.planAndCreateTask({
+      ai,
+      command,
+      deviceId,
+      autoStart: body.autoStart === true,
+    });
+    res.json({ ok: task.status !== 'failed', task });
+  });
+
+  app.post(
+    '/api/admin/agent/tasks/:taskId/start',
+    adminLimiter,
+    requireDeveloper,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const taskId = String(req.params.taskId || '').trim();
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        deviceId?: unknown;
+      };
+      const deviceId =
+        typeof body.deviceId === 'string' && /^dev_[a-zA-Z0-9_-]{8,40}$/.test(body.deviceId.trim())
+          ? body.deviceId.trim()
+          : null;
+      const result = codexAgentHub.startOrResumeTask(taskId, deviceId);
+      if ('error' in result && typeof result.status === 'number') {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, task: result });
+    },
+  );
+
+  app.post(
+    '/api/admin/agent/tasks/:taskId/pause',
+    adminLimiter,
+    requireDeveloper,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const task = codexAgentHub.pauseTask(String(req.params.taskId || '').trim());
+      if (!task) {
+        res.status(404).json({ error: 'Задача не найдена.' });
+        return;
+      }
+      res.json({ ok: true, task });
+    },
+  );
+
+  app.post(
+    '/api/admin/agent/tasks/:taskId/stop',
+    adminLimiter,
+    requireDeveloper,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const task = codexAgentHub.stopTask(String(req.params.taskId || '').trim());
+      if (!task) {
+        res.status(404).json({ error: 'Задача не найдена.' });
+        return;
+      }
+      res.json({ ok: true, task });
+    },
+  );
+
+  app.post(
+    '/api/admin/agent/tasks/:taskId/confirm',
+    adminLimiter,
+    requireDeveloper,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        stepId?: unknown;
+        approved?: unknown;
+      };
+      const stepId = typeof body.stepId === 'string' ? body.stepId.trim() : '';
+      if (!stepId || typeof body.approved !== 'boolean') {
+        res.status(400).json({ error: 'Некорректные параметры подтверждения.' });
+        return;
+      }
+      const result = codexAgentHub.confirmStep(
+        String(req.params.taskId || '').trim(),
+        stepId,
+        body.approved,
+      );
+      if ('error' in result && typeof result.status === 'number') {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, task: result });
+    },
+  );
+
+  app.post('/api/admin/agent/stop-all', adminLimiter, requireDeveloper, (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const stoppedCount = codexAgentHub.emergencyStopAll();
+    res.json({ ok: true, stoppedCount });
+  });
+
+  app.delete('/api/admin/agent/audit', adminLimiter, requireDeveloper, (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    codexAgentHub.clearAuditLog();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/agent/browser-fetch', adminLimiter, requireDeveloper, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { url?: unknown };
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 1000) {
+      res.status(400).json({ error: 'Укажите корректную HTTPS-ссылку.' });
+      return;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'Некорректный формат URL.' });
+      return;
+    }
+    if (
+      parsed.protocol !== 'https:' ||
+      Boolean(parsed.username) ||
+      Boolean(parsed.password) ||
+      (parsed.port && parsed.port !== '443') ||
+      (await resolvesToBlockedIp(parsed.hostname))
+    ) {
+      res.status(400).json({ error: 'Разрешены только публичные HTTPS-сайты.' });
+      return;
+    }
+    try {
+      const html = await fetchTextWithLimit(
+        parsed.toString(),
+        { 'User-Agent': 'CodexAI-Agent/1.2' },
+        AbortSignal.timeout(5000),
+        500_000,
+      );
+      if (!html) {
+        res.status(502).json({ error: 'Не удалось загрузить страницу или сайт не ответил.' });
+        return;
+      }
+      const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const title = redactSecrets(stripHtmlTags(titleMatch?.[1] || parsed.hostname)).slice(0, 180);
+      const withoutScripts = html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ');
+      const excerpt = redactSecrets(stripHtmlTags(withoutScripts)).slice(0, 900);
+      res.json({
+        ok: true,
+        url: parsed.toString(),
+        title,
+        excerpt,
+        bytes: html.length,
+      });
+    } catch {
+      res.status(502).json({ error: 'Превышено время ожидания при загрузке страницы.' });
+    }
+  });
+
+  app.get('/api/admin/agent/diagnose', adminLimiter, requireDeveloper, (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const mem = process.memoryUsage();
+    const snap = codexAgentHub.getSnapshot();
+    const cooldownModels: string[] = [];
+    for (const model of ALLOWED_MODELS) {
+      if (isModelInCooldown(model) || isModelDailyExhausted(model) || isModelOverloaded(model)) {
+        cooldownModels.push(model);
+      }
+    }
+    const onlineDevices = snap.devices.filter((d) => d.online);
+    const activeTasks = snap.tasks.filter(
+      (t) => t.status === 'running' || t.status === 'awaiting_confirmation' || t.status === 'paused',
+    );
+    const summaryLines = [
+      `Сервер: онлайн (аптайм ${Math.max(0, Math.floor((Date.now() - serverControlState.startedAt) / 1000))} сек)`,
+      `Память процесса: ${Math.round(mem.rss / (1024 * 1024))} МБ RSS / ${Math.round(mem.heapUsed / (1024 * 1024))} МБ heap`,
+      `Активные запросы: ${serverControlState.activeRequests}`,
+      `ИИ Gemini: ${getConfiguredApiKey() ? 'подключён' : 'не настроен'}`,
+      `Модели на паузе (квота/перегрузка): ${cooldownModels.length > 0 ? cooldownModels.join(', ') : 'нет'}`,
+      `Устройства онлайн: ${onlineDevices.length} из ${snap.devices.length}`,
+      `Активные задачи агента: ${activeTasks.length}`,
+    ];
+    res.json({
+      ok: true,
+      uptimeSeconds: Math.max(0, Math.floor((Date.now() - serverControlState.startedAt) / 1000)),
+      rssMb: Math.round(mem.rss / (1024 * 1024)),
+      heapMb: Math.round(mem.heapUsed / (1024 * 1024)),
+      activeRequests: serverControlState.activeRequests,
+      geminiReady: Boolean(getConfiguredApiKey()),
+      cooldownModels,
+      devicesTotal: snap.devices.length,
+      devicesOnline: onlineDevices.length,
+      activeTasks: activeTasks.length,
+      summary: summaryLines.join('\n'),
+    });
+  });
+
+  app.get(
+    '/api/admin/agent/companion/desktop',
+    adminLimiter,
+    requireDeveloper,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="codex-agent-desktop.mjs"');
+      const proto = isHttpsRequest(req) ? 'https' : 'http';
+      const host = getRequestHost(req) || '127.0.0.1:3000';
+      const origin = process.env.APP_URL?.trim() || `${proto}://${host}`;
+      res.send(buildDesktopCompanionScript(origin));
+    },
+  );
+
+  app.get(
+    '/api/admin/agent/companion/android',
+    adminLimiter,
+    requireDeveloper,
+    (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(410).json({ error: 'CODEX AGENT доступен только на компьютере (macOS, Windows, Linux).' });
+    },
+  );
+
+  app.get(
+    '/api/admin/agent/companion/ios',
+    adminLimiter,
+    requireDeveloper,
+    (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(410).json({ error: 'CODEX AGENT доступен только на компьютере (macOS, Windows, Linux).' });
+    },
+  );
+
+  // Authenticated bridge endpoints used strictly by paired desktop devices
+  app.post('/api/agent-bridge/pair', agentPairLimiter, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      code?: unknown;
+      name?: unknown;
+      platform?: unknown;
+      osVersion?: unknown;
+      agentVersion?: unknown;
+      workspaceHint?: unknown;
+      capabilities?: unknown;
+      permissionsGranted?: unknown;
+    };
+    const rawPlat = typeof body.platform === 'string' ? body.platform.toLowerCase() : '';
+    if (rawPlat === 'ios' || rawPlat === 'android') {
+      res.status(400).json({ error: 'CODEX AGENT доступен только на компьютере (macOS, Windows, Linux).' });
+      return;
+    }
+    if (!VALID_AGENT_PLATFORMS.has(rawPlat as AgentDevicePlatform)) {
+      res.status(400).json({ error: 'Неподдерживаемая платформа устройства.' });
+      return;
+    }
+    const result = codexAgentHub.pairDeviceWithCode({
+      code: typeof body.code === 'string' ? body.code : '',
+      name: typeof body.name === 'string' ? body.name : '',
+      platform: rawPlat as AgentDevicePlatform,
+      osVersion: typeof body.osVersion === 'string' ? body.osVersion : undefined,
+      agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+      workspaceHint: typeof body.workspaceHint === 'string' ? body.workspaceHint : undefined,
+      capabilities:
+        body.capabilities && typeof body.capabilities === 'object'
+          ? (body.capabilities as Record<string, boolean>)
+          : undefined,
+      permissionsGranted: Array.isArray(body.permissionsGranted)
+        ? body.permissionsGranted.filter((x): x is string => typeof x === 'string')
+        : undefined,
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, device: result.device, deviceToken: result.deviceToken });
+  });
+
+  app.post('/api/agent-bridge/poll', agentBridgeLimiter, requireAgentDevice, async (req: Request, res: Response) => {
+    const device = res.locals.agentDevice as AgentDeviceRecord;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      capabilities?: unknown;
+      permissionsGranted?: unknown;
+      workspaceHint?: unknown;
+      osVersion?: unknown;
+      agentVersion?: unknown;
+      waitMs?: unknown;
+    };
+    codexAgentHub.updateDeviceHeartbeat(device, {
+      capabilities:
+        body.capabilities && typeof body.capabilities === 'object'
+          ? (body.capabilities as Record<string, boolean>)
+          : undefined,
+      permissionsGranted: Array.isArray(body.permissionsGranted)
+        ? body.permissionsGranted.filter((x): x is string => typeof x === 'string')
+        : undefined,
+      workspaceHint: typeof body.workspaceHint === 'string' ? body.workspaceHint : undefined,
+      osVersion: typeof body.osVersion === 'string' ? body.osVersion : undefined,
+      agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+    });
+    const requestedWait =
+      typeof body.waitMs === 'number' && Number.isFinite(body.waitMs)
+        ? Math.max(0, Math.min(15_000, Math.round(body.waitMs)))
+        : 0;
+    const abortCtrl = new AbortController();
+    const onClose = () => abortCtrl.abort();
+    req.once('close', onClose);
+    try {
+      const next =
+        requestedWait > 0
+          ? await codexAgentHub.waitForCommandForDevice(device, requestedWait, abortCtrl.signal)
+          : codexAgentHub.pollNextCommandForDevice(device);
+      if (!res.writableEnded) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: true, ...next });
+      }
+    } finally {
+      req.removeListener('close', onClose);
+    }
+  });
+
+  app.post('/api/agent-bridge/frame', agentBridgeLimiter, requireAgentDevice, (req: Request, res: Response) => {
+    const device = res.locals.agentDevice as AgentDeviceRecord;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      mimeType?: unknown;
+      dataBase64?: unknown;
+      width?: unknown;
+      height?: unknown;
+    };
+    const stored = codexAgentHub.storeLiveFrame(device, body);
+    if (!stored.ok) {
+      res.status(400).json({ error: stored.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/agent-bridge/result', agentBridgeLimiter, requireAgentDevice, (req: Request, res: Response) => {
+    const device = res.locals.agentDevice as AgentDeviceRecord;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      taskId?: unknown;
+      stepId?: unknown;
+      ok?: unknown;
+      summary?: unknown;
+      error?: unknown;
+    };
+    const taskId = typeof body.taskId === 'string' ? body.taskId.trim() : '';
+    const stepId = typeof body.stepId === 'string' ? body.stepId.trim() : '';
+    if (!taskId || !stepId || typeof body.ok !== 'boolean') {
+      res.status(400).json({ error: 'Некорректный отчёт о выполнении шага.' });
+      return;
+    }
+    const result = codexAgentHub.recordCommandResult(device, {
+      taskId,
+      stepId,
+      ok: body.ok,
+      summary: typeof body.summary === 'string' ? body.summary : undefined,
+      error: typeof body.error === 'string' ? body.error : undefined,
+    });
+    if (!result.ok) {
+      res.status(404).json({ error: result.error || 'Не удалось записать результат.' });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post(
+    '/api/agent-bridge/mobile/event',
+    agentBridgeLimiter,
+    requireAgentDevice,
+    (req: Request, res: Response) => {
+      const device = res.locals.agentDevice as AgentDeviceRecord;
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        kind?: unknown;
+        summary?: unknown;
+        details?: unknown;
+      };
+      const summary = typeof body.summary === 'string' ? body.summary.trim() : '';
+      if (!summary) {
+        res.status(400).json({ error: 'Пустое событие.' });
+        return;
+      }
+      codexAgentHub.recordMobileEvent(device, {
+        kind: typeof body.kind === 'string' ? body.kind.slice(0, 40) : 'event',
+        summary,
+        details: typeof body.details === 'string' ? body.details : undefined,
+      });
+      res.json({ ok: true });
+    },
+  );
 
   app.post('/api/chat', chatLimiter, parseChatMiddleware, async (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
@@ -3180,7 +4080,7 @@ async function startServer(): Promise<void> {
       if (!res.writableEnded) {
         res.write(': keepalive\n\n');
       }
-    }, 2000);
+    }, 10_000);
 
     const writeEvent = (payload: Record<string, unknown>) => {
       if (!res.writableEnded) {
@@ -3197,18 +4097,22 @@ async function startServer(): Promise<void> {
 
       for (const item of validatedFiles) {
         const { file, category, mimeType } = item;
+        const safeOriginalName = String(file.originalname || 'file')
+          .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+          .trim()
+          .slice(0, 120) || 'file';
 
         if (category === 'txt') {
           const decoded = file.buffer.toString('utf8').trim();
           if (!decoded) {
             writeEvent({
-              error: `Текстовый файл «${file.originalname}» пуст.`,
+              error: `Текстовый файл «${safeOriginalName}» пуст.`,
             });
             res.end();
             return;
           }
           attachmentParts.push({
-            text: `Содержимое текстового файла «${file.originalname}»:\n\`\`\`\n${decoded.slice(0, 120000)}\n\`\`\``,
+            text: `Содержимое текстового файла «${safeOriginalName}»:\n\`\`\`\n${decoded.slice(0, 120000)}\n\`\`\``,
           });
         } else if (category === 'docx') {
           try {
@@ -3216,17 +4120,17 @@ async function startServer(): Promise<void> {
             const extracted = (result.value || '').trim();
             if (!extracted) {
               writeEvent({
-                error: `Документ DOCX «${file.originalname}» не содержит читаемого текста.`,
+                error: `Документ DOCX «${safeOriginalName}» не содержит читаемого текста.`,
               });
               res.end();
               return;
             }
             attachmentParts.push({
-              text: `Текст документа DOCX «${file.originalname}»:\n\n${extracted.slice(0, 120000)}`,
+              text: `Текст документа DOCX «${safeOriginalName}»:\n\n${extracted.slice(0, 120000)}`,
             });
           } catch {
             writeEvent({
-              error: `Не удалось прочитать DOCX-файл «${file.originalname}». Убедитесь, что файл не повреждён.`,
+              error: `Не удалось прочитать DOCX-файл «${safeOriginalName}». Убедитесь, что файл не повреждён.`,
             });
             res.end();
             return;
@@ -3247,7 +4151,8 @@ async function startServer(): Promise<void> {
           });
         } else {
           // Video or large PDF via Gemini Files API
-          const safeExt = path.extname(file.originalname || '').replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+          const rawExt = path.extname(safeOriginalName).toLowerCase();
+          const safeExt = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : '.bin';
           const tempPath = path.join(os.tmpdir(), `codex_${crypto.randomUUID()}${safeExt}`);
           tempFilePaths.push(tempPath);
           await fs.promises.writeFile(tempPath, file.buffer);
@@ -3256,7 +4161,7 @@ async function startServer(): Promise<void> {
             file: tempPath,
             config: {
               mimeType,
-              displayName: file.originalname.slice(0, 120),
+              displayName: safeOriginalName,
             },
           });
 
@@ -5183,8 +6088,12 @@ AI: <сразу твой короткий (1–3 предложения), жив
   const ALLOWED_TTS_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
   let preferredTtsApiVersion: 'v1beta' | 'v1alpha' = 'v1beta';
 
+  const MAX_LIVE_TTS_AUDIO_BYTES = 12 * 1024 * 1024; // 12 MB safety cap
+
   function cleanTextForSpeechServer(rawText: string): string {
     return rawText
+      .slice(0, 12000)
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
       .replace(/```[\s\S]*?```/g, ' код приведён в чате ')
       .replace(/`([^`]+)`/g, '$1')
       .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
@@ -5231,11 +6140,48 @@ AI: <сразу твой короткий (1–3 предложения), жив
     return Buffer.concat([header, audioBytes]);
   }
 
+  const TTS_PHRASE_CACHE_MAX = 80;
+  const TTS_PHRASE_CACHE_MAX_LEN = 220;
+  const TTS_PHRASE_CACHE_MAX_BYTES = 2 * 24000 * 18; // ~18s of 24kHz 16-bit mono PCM
+  const ttsPhraseCache = new Map<string, Buffer>();
+
+  function getCachedTtsPcm(cacheKey: string): Buffer | null {
+    const existing = ttsPhraseCache.get(cacheKey);
+    if (!existing) return null;
+    // Refresh LRU order
+    ttsPhraseCache.delete(cacheKey);
+    ttsPhraseCache.set(cacheKey, existing);
+    return existing;
+  }
+
+  function storeCachedTtsPcm(cacheKey: string, pcmBuffer: Buffer): void {
+    if (!pcmBuffer || pcmBuffer.length < 4 || pcmBuffer.length > TTS_PHRASE_CACHE_MAX_BYTES) {
+      return;
+    }
+    if (ttsPhraseCache.has(cacheKey)) {
+      ttsPhraseCache.delete(cacheKey);
+    }
+    while (ttsPhraseCache.size >= TTS_PHRASE_CACHE_MAX) {
+      const oldestKey = ttsPhraseCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      ttsPhraseCache.delete(oldestKey);
+    }
+    ttsPhraseCache.set(cacheKey, pcmBuffer);
+  }
+
+  function stripWavHeaderIfPresent(audioBytes: Buffer): Buffer {
+    if (audioBytes.length >= 44 && audioBytes.subarray(0, 4).toString('ascii') === 'RIFF') {
+      return audioBytes.subarray(44);
+    }
+    return audioBytes;
+  }
+
   app.post('/api/tts', ttsLimiter, async (req: Request, res: Response) => {
     if (!serverControlState.serviceEnabled) {
       res.status(503).json({
         code: 'SERVER_PAUSED',
         error: 'Голосовое озвучивание временно остановлено разработчиком.',
+        fallback: 'browser',
       });
       return;
     }
@@ -5245,6 +6191,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
       res.status(503).json({
         code: 'API_KEY_MISSING',
         error: 'Ключ GEMINI_API_KEY не настроен на сервере.',
+        fallback: 'browser',
       });
       return;
     }
@@ -5267,9 +6214,33 @@ AI: <сразу твой короткий (1–3 предложения), жив
     const requestedVoice = typeof body.voiceName === 'string' ? body.voiceName.trim() : '';
     const voiceName = ALLOWED_TTS_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
     const wantsStream = req.query.stream === '1';
+    const isCacheablePhrase = speechText.length <= TTS_PHRASE_CACHE_MAX_LEN;
+    const cacheKey = isCacheablePhrase ? `${voiceName}:${speechText.toLowerCase()}` : '';
+
+    if (cacheKey) {
+      const cachedPcm = getCachedTtsPcm(cacheKey);
+      if (cachedPcm) {
+        if (wantsStream) {
+          res.status(200);
+          res.setHeader('Content-Type', 'audio/l16;rate=24000');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Sample-Rate', '24000');
+          res.setHeader('X-TTS-Cache', 'HIT');
+          res.send(cachedPcm);
+        } else {
+          const cachedWav = ensureWavHeader(cachedPcm, 'audio/l16;rate=24000');
+          res.setHeader('Content-Type', 'audio/wav');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-TTS-Cache', 'HIT');
+          res.setHeader('Content-Length', String(cachedWav.length));
+          res.send(cachedWav);
+        }
+        return;
+      }
+    }
 
     const abortController = new AbortController();
-    const timeoutTimer = setTimeout(() => abortController.abort(), 15000);
+    const timeoutTimer = setTimeout(() => abortController.abort(), 22000);
     res.on('close', () => {
       if (!res.writableEnded) {
         abortController.abort();
@@ -5279,19 +6250,25 @@ AI: <сразу твой короткий (1–3 предложения), жив
     serverControlState.activeRequests += 1;
 
     try {
+      const getTtsPromptText = (model: string): string =>
+        model.startsWith('gemini-2.5-')
+          ? `Прочитай вслух следующий текст дословно, без комментариев и лишних слов:\n${speechText}`
+          : speechText;
+
       const synthesizeWithModel = async (
         client: GoogleGenAI,
         model: string,
         useSpeechMetadata: boolean,
       ): Promise<Buffer | null> => {
+        const promptText = getTtsPromptText(model);
         const part = useSpeechMetadata
           ? {
-              text: speechText,
+              text: promptText,
               speechMetadata: {
                 style: 'Естественная, живая и выразительная русская речь',
               },
             }
-          : { text: speechText };
+          : { text: promptText };
 
         const response = await client.models.generateContent({
           model,
@@ -5323,7 +6300,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
       ): Promise<boolean> => {
         const responseStream = await client.models.generateContentStream({
           model,
-          contents: [{ role: 'user', parts: [{ text: speechText }] }],
+          contents: [{ role: 'user', parts: [{ text: getTtsPromptText(model) }] }],
           config: {
             abortSignal: abortController.signal,
             responseModalities: ['AUDIO'],
@@ -5339,6 +6316,8 @@ AI: <сразу твой короткий (1–3 предложения), жив
         let isFirstAudioChunk = true;
         let leftoverByte: Buffer | null = null;
         let totalAudioBytes = 0;
+        const collectedChunks: Buffer[] = [];
+        let canCacheStream = isCacheablePhrase;
 
         for await (const chunk of responseStream) {
           if (abortController.signal.aborted) break;
@@ -5346,12 +6325,10 @@ AI: <сразу твой короткий (1–3 предложения), жив
           for (const p of parts) {
             const inlineData = (p as { inlineData?: { data?: string; mimeType?: string } }).inlineData;
             if (!inlineData?.data) continue;
-            let buf = Buffer.from(inlineData.data, 'base64');
+            let buf: Buffer = Buffer.from(inlineData.data, 'base64');
             if (isFirstAudioChunk) {
               isFirstAudioChunk = false;
-              if (buf.length >= 44 && buf.subarray(0, 4).toString('ascii') === 'RIFF') {
-                buf = buf.subarray(44);
-              }
+              buf = stripWavHeaderIfPresent(buf);
             }
             if (leftoverByte) {
               buf = Buffer.concat([leftoverByte, buf]);
@@ -5372,6 +6349,14 @@ AI: <сразу твой короткий (1–3 предложения), жив
               res.flushHeaders?.();
             }
             totalAudioBytes += buf.length;
+            if (canCacheStream) {
+              if (totalAudioBytes <= TTS_PHRASE_CACHE_MAX_BYTES) {
+                collectedChunks.push(buf);
+              } else {
+                canCacheStream = false;
+                collectedChunks.length = 0;
+              }
+            }
             res.write(buf);
           }
         }
@@ -5379,21 +6364,215 @@ AI: <сразу твой короткий (1–3 предложения), жив
         if (headersOpened && !res.writableEnded) {
           res.end();
         }
+        if (
+          canCacheStream &&
+          !abortController.signal.aborted &&
+          totalAudioBytes > 0 &&
+          collectedChunks.length > 0 &&
+          cacheKey
+        ) {
+          storeCachedTtsPcm(cacheKey, Buffer.concat(collectedChunks));
+        }
         return totalAudioBytes > 0;
       };
 
-      const candidateModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+      const synthesizeViaLiveApi = async (
+        model: string,
+      ): Promise<{ ok: boolean; wavBuffer: Buffer | null }> => {
+        const liveClient = getGeminiClientWithVersion(apiKey, 'v1beta');
+        let headersOpened = false;
+        let isFirstAudioChunk = true;
+        let leftoverByte: Buffer | null = null;
+        let totalAudioBytes = 0;
+        const collectedForCache: Buffer[] = [];
+        const collectedForWav: Buffer[] = [];
+        let canCacheStream = isCacheablePhrase;
+        let liveSession: { close?: () => void } | null = null;
+
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (err?: unknown) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(localTimer);
+            abortController.signal.removeEventListener('abort', onAbort);
+            try {
+              liveSession?.close?.();
+            } catch {
+              // ignore
+            }
+            liveSession = null;
+            if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          };
+
+          const onAbort = () => finish();
+          if (abortController.signal.aborted) {
+            finish();
+            return;
+          }
+          abortController.signal.addEventListener('abort', onAbort, { once: true });
+
+          const localTimer = setTimeout(() => {
+            finish(totalAudioBytes > 0 ? undefined : new Error('LIVE_TTS_TIMEOUT'));
+          }, 16000);
+
+          liveClient.live
+            .connect({
+              model,
+              config: {
+                responseModalities: [Modality.AUDIO],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName },
+                  },
+                },
+                systemInstruction:
+                  'You are a pure text-to-speech synthesizer. Read aloud ONLY the exact text provided by the user after the colon, word for word in its original language. Never answer questions, never react, never add greetings, commentary, or extra words. Start reading immediately.',
+              },
+              callbacks: {
+                onmessage: (message) => {
+                  if (settled || abortController.signal.aborted) return;
+                  const parts = message.serverContent?.modelTurn?.parts ?? [];
+                  for (const p of parts) {
+                    const b64 = p.inlineData?.data;
+                    if (!b64) continue;
+                    let buf: Buffer = Buffer.from(b64, 'base64');
+                    if (isFirstAudioChunk) {
+                      isFirstAudioChunk = false;
+                      buf = stripWavHeaderIfPresent(buf);
+                    }
+                    if (leftoverByte) {
+                      buf = Buffer.concat([leftoverByte, buf]);
+                      leftoverByte = null;
+                    }
+                    if (buf.length % 2 === 1) {
+                      leftoverByte = buf.subarray(buf.length - 1);
+                      buf = buf.subarray(0, buf.length - 1);
+                    }
+                    if (buf.length === 0) continue;
+
+                    totalAudioBytes += buf.length;
+                    if (totalAudioBytes > MAX_LIVE_TTS_AUDIO_BYTES) {
+                      finish();
+                      return;
+                    }
+                    if (wantsStream) {
+                      if (!headersOpened) {
+                        headersOpened = true;
+                        res.status(200);
+                        res.setHeader('Content-Type', 'audio/l16;rate=24000');
+                        res.setHeader('Cache-Control', 'no-store');
+                        res.setHeader('X-Sample-Rate', '24000');
+                        res.flushHeaders?.();
+                      }
+                      if (canCacheStream) {
+                        if (totalAudioBytes <= TTS_PHRASE_CACHE_MAX_BYTES) {
+                          collectedForCache.push(buf);
+                        } else {
+                          canCacheStream = false;
+                          collectedForCache.length = 0;
+                        }
+                      }
+                      res.write(buf);
+                    } else {
+                      collectedForWav.push(buf);
+                    }
+                  }
+                  if (message.serverContent?.turnComplete) {
+                    finish();
+                  }
+                },
+                onerror: (err) => {
+                  finish(err);
+                },
+                onclose: () => {
+                  finish();
+                },
+              },
+            })
+            .then((session) => {
+              if (settled || abortController.signal.aborted) {
+                try {
+                  session.close();
+                } catch {
+                  // ignore
+                }
+                finish();
+                return;
+              }
+              liveSession = session;
+              session.sendClientContent({
+                turns: [
+                  {
+                    role: 'user',
+                    parts: [{ text: `Прочитай дословно, НЕ отвечай: ${speechText}` }],
+                  },
+                ],
+                turnComplete: true,
+              });
+            })
+            .catch((err) => {
+              finish(err);
+            });
+        });
+
+        if (wantsStream) {
+          if (headersOpened && !res.writableEnded) {
+            res.end();
+          }
+          if (
+            canCacheStream &&
+            !abortController.signal.aborted &&
+            totalAudioBytes > 0 &&
+            collectedForCache.length > 0 &&
+            cacheKey
+          ) {
+            storeCachedTtsPcm(cacheKey, Buffer.concat(collectedForCache));
+          }
+          return { ok: totalAudioBytes > 0, wavBuffer: null };
+        }
+
+        if (totalAudioBytes > 0 && collectedForWav.length > 0) {
+          const fullPcm = Buffer.concat(collectedForWav);
+          return {
+            ok: true,
+            wavBuffer: ensureWavHeader(fullPcm, 'audio/l16;rate=24000'),
+          };
+        }
+        return { ok: false, wavBuffer: null };
+      };
+
+      const candidateModels = [
+        'gemini-3.8-flash-lite-tts',
+        'gemini-3.8-flash-tts',
+        'gemini-3.1-flash-tts-preview',
+        'gemini-2.5-flash-preview-tts',
+      ];
+      const liveFallbackModels = [
+        'gemini-4-live',
+        'gemini-3.8-live',
+        'gemini-3.1-flash-live-preview',
+      ];
       const candidateVersions: Array<'v1beta' | 'v1alpha'> =
         preferredTtsApiVersion === 'v1alpha' ? ['v1alpha', 'v1beta'] : ['v1beta', 'v1alpha'];
       let wavBuffer: Buffer | null = null;
       let streamedDone = false;
       let lastErr: unknown = null;
       let skippedDailyCount = 0;
+      let sawDailyError = false;
 
       outerLoop: for (const model of candidateModels) {
         if (abortController.signal.aborted) break;
         if (isModelDailyExhausted(model)) {
           skippedDailyCount += 1;
+          sawDailyError = true;
+          continue;
+        }
+        if (isModelInCooldown(model)) {
           continue;
         }
 
@@ -5425,6 +6604,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
                 ? String((err as { message?: unknown }).message || '')
                 : '';
             if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+              if (isDailyQuotaMessage(msg)) sawDailyError = true;
               markModelRateLimited(model, msg);
               break;
             }
@@ -5440,6 +6620,60 @@ AI: <сразу твой короткий (1–3 предложения), жив
           res.status(504).json({
             code: 'TTS_TIMEOUT',
             error: 'Озвучивание заняло слишком много времени. Попробуйте ещё раз.',
+            fallback: 'browser',
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
+
+      // Если стандартные TTS-модели упёрлись в лимит или не ответили, мгновенно продолжаем тем же самым голосом через Live API
+      if (!streamedDone && (!wavBuffer || wavBuffer.length <= 44)) {
+        for (const liveModel of liveFallbackModels) {
+          if (abortController.signal.aborted) break;
+          if (isModelDailyExhausted(liveModel)) {
+            skippedDailyCount += 1;
+            sawDailyError = true;
+            continue;
+          }
+          if (isModelInCooldown(liveModel)) {
+            continue;
+          }
+          try {
+            const liveResult = await synthesizeViaLiveApi(liveModel);
+            if (wantsStream && (liveResult.ok || res.headersSent)) {
+              streamedDone = true;
+              break;
+            }
+            if (!wantsStream && liveResult.ok && liveResult.wavBuffer) {
+              wavBuffer = liveResult.wavBuffer;
+              break;
+            }
+          } catch (liveErr: unknown) {
+            lastErr = liveErr;
+            if (res.headersSent) {
+              if (!res.writableEnded) res.end();
+              return;
+            }
+            const lMsg =
+              typeof liveErr === 'object' && liveErr !== null && 'message' in liveErr
+                ? String((liveErr as { message?: unknown }).message || '')
+                : '';
+            if (lMsg.includes('429') || lMsg.includes('RESOURCE_EXHAUSTED')) {
+              if (isDailyQuotaMessage(lMsg)) sawDailyError = true;
+              markModelRateLimited(liveModel, lMsg);
+            }
+          }
+        }
+      }
+
+      if (abortController.signal.aborted) {
+        if (!res.headersSent && !res.writableEnded) {
+          res.status(504).json({
+            code: 'TTS_TIMEOUT',
+            error: 'Озвучивание заняло слишком много времени. Попробуйте ещё раз.',
+            fallback: 'browser',
           });
         } else if (!res.writableEnded) {
           res.end();
@@ -5451,10 +6685,17 @@ AI: <сразу твой короткий (1–3 предложения), жив
         if (streamedDone) {
           return;
         }
-        // Если потоковый режим не вернул чанки, делаем fallback на обычный WAV по доступным моделям
+        // Резервный WAV-проход по доступным TTS-моделям
         wavFallbackLoop: for (const model of candidateModels) {
           if (abortController.signal.aborted) break;
-          if (isModelDailyExhausted(model)) continue;
+          if (isModelDailyExhausted(model)) {
+            skippedDailyCount += 1;
+            sawDailyError = true;
+            continue;
+          }
+          if (isModelInCooldown(model)) {
+            continue;
+          }
           for (const apiVersion of candidateVersions) {
             if (abortController.signal.aborted) break wavFallbackLoop;
             const fallbackClient = getGeminiClientWithVersion(apiKey, apiVersion);
@@ -5468,6 +6709,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
                   ? String((fbErr as { message?: unknown }).message || '')
                   : '';
               if (fbMsg.includes('429') || fbMsg.includes('RESOURCE_EXHAUSTED')) {
+                if (isDailyQuotaMessage(fbMsg)) sawDailyError = true;
                 markModelRateLimited(model, fbMsg);
                 break;
               }
@@ -5481,6 +6723,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
           res.status(504).json({
             code: 'TTS_TIMEOUT',
             error: 'Озвучивание заняло слишком много времени. Попробуйте ещё раз.',
+            fallback: 'browser',
           });
         } else if (!res.writableEnded) {
           res.end();
@@ -5489,10 +6732,14 @@ AI: <сразу твой короткий (1–3 предложения), жив
       }
 
       if (!wavBuffer || wavBuffer.length <= 44) {
-        if (!lastErr && skippedDailyCount > 0) {
+        if (sawDailyError || (!lastErr && skippedDailyCount > 0)) {
           throw new Error('429 RESOURCE_EXHAUSTED per day');
         }
         throw lastErr ?? new Error('TTS_EMPTY_AUDIO');
+      }
+
+      if (cacheKey) {
+        storeCachedTtsPcm(cacheKey, stripWavHeaderIfPresent(wavBuffer));
       }
 
       res.setHeader('Content-Type', 'audio/wav');
@@ -5505,6 +6752,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
           res.status(504).json({
             code: 'TTS_TIMEOUT',
             error: 'Озвучивание заняло слишком много времени. Попробуйте ещё раз.',
+            fallback: 'browser',
           });
         } else if (!res.writableEnded) {
           res.end();
@@ -5518,6 +6766,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
       ).replace(/AIza[A-Za-z0-9_-]+/g, '[redacted]');
       console.error('[Codex AI /api/tts] error:', rawMsg.slice(0, 400));
       const isRateLimit = rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED');
+      const isDailyLimit = isRateLimit && isDailyQuotaMessage(rawMsg);
       const isAuthErr =
         rawMsg.includes('401') ||
         rawMsg.includes('403') ||
@@ -5525,14 +6774,21 @@ AI: <сразу твой короткий (1–3 предложения), жив
         rawMsg.includes('API_KEY_INVALID');
       if (!res.headersSent) {
         res.status(isRateLimit ? 429 : isAuthErr ? 403 : 500).json({
-          code: isRateLimit ? 'RATE_LIMIT' : isAuthErr ? 'API_KEY_ERROR' : 'TTS_ERROR',
-          error: isRateLimit
-            ? isDailyQuotaMessage(rawMsg)
-              ? 'Исчерпан суточный лимит озвучивания Google Gemini API. Вы можете продолжать общение текстом.'
-              : 'Слишком много запросов на озвучивание. Подождите несколько секунд.'
-            : isAuthErr
-              ? 'Ошибка доступа к сервису озвучивания. Проверьте ключ API в настройках проекта.'
-              : 'Не удалось озвучить ответ. Проверьте подключение и попробуйте снова.',
+          code: isDailyLimit
+            ? 'TTS_DAILY_LIMIT'
+            : isRateLimit
+              ? 'RATE_LIMIT'
+              : isAuthErr
+                ? 'API_KEY_ERROR'
+                : 'TTS_ERROR',
+          fallback: isAuthErr ? undefined : 'browser',
+          error: isDailyLimit
+            ? 'Суточный лимит серверной озвучки исчерпан — переключаюсь на встроенный голос устройства без ограничений.'
+            : isRateLimit
+              ? 'Серверная озвучка временно перегружена — переключаюсь на встроенный голос устройства.'
+              : isAuthErr
+                ? 'Ошибка доступа к сервису озвучивания. Проверьте ключ API в настройках проекта.'
+                : 'Не удалось озвучить ответ на сервере. Попробуйте снова или используйте встроенный голос.',
         });
       }
     } finally {
@@ -5765,12 +7021,21 @@ AI: <сразу твой короткий (1–3 предложения), жив
     const normalized = path.posix.normalize(lower);
     const isViteDevImport =
       process.env.NODE_ENV !== 'production' && req.query.import !== undefined;
-    const isHiddenDotPath =
-      normalized.startsWith('/.') && !normalized.startsWith('/.well-known/');
+    const isProd = process.env.NODE_ENV === 'production';
+    const pathSegments = normalized.split('/').filter(Boolean);
+    const isDevViteCache = !isProd && normalized.startsWith('/node_modules/.vite/');
+    const hasHiddenSegment =
+      !normalized.startsWith('/.well-known/') &&
+      !isDevViteCache &&
+      pathSegments.some((seg) => seg.startsWith('.') && seg !== '.well-known');
+    const hasSensitiveExtension = /\.(?:env|pem|key|crt|p12|pfx|bak|old|orig|sql|log)$/.test(
+      normalized,
+    );
 
     if (
       lower.includes('\0') ||
-      isHiddenDotPath ||
+      hasHiddenSegment ||
+      hasSensitiveExtension ||
       normalized === '/.data' ||
       normalized.startsWith('/.data/') ||
       normalized === '/server.ts' ||
@@ -5794,6 +7059,15 @@ AI: <сразу твой короткий (1–3 предложения), жив
       normalized === '/draft_firestore.rules' ||
       normalized === '/metadata.json' ||
       normalized === '/npm-debug.log' ||
+      normalized === '/agent' ||
+      normalized.startsWith('/agent/') ||
+      normalized === '/codex-agent' ||
+      normalized.startsWith('/codex-agent/') ||
+      normalized === '/admin/agent' ||
+      normalized.startsWith('/admin/agent/') ||
+      normalized === '/developer/agent' ||
+      normalized.startsWith('/developer/agent/') ||
+      (isProd && (normalized.startsWith('/@fs/') || normalized.startsWith('/node_modules/'))) ||
       (normalized === '/firebase-applet-config.json' && !isViteDevImport)
     ) {
       res.status(403).json({ error: 'Доступ запрещён.' });
@@ -5803,9 +7077,10 @@ AI: <сразу твой короткий (1–3 предложения), жив
   });
 
   const httpServer = http.createServer(app);
-  httpServer.requestTimeout = 0;
+  httpServer.requestTimeout = 300_000; // 5 min cap (blocks Slowloris while allowing large media uploads)
   httpServer.keepAliveTimeout = 65000;
   httpServer.headersTimeout = 66000;
+  httpServer.maxHeadersCount = 100;
 
   if (process.env.NODE_ENV !== 'production') {
     const viteClientNoReloadStub = `
@@ -5898,19 +7173,142 @@ export class ErrorOverlay {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const realDistDir = fs.existsSync(distDir) ? fs.realpathSync(distDir) : distDir;
+    const gzipCache = new Map<string, { buf: Buffer; mime: string; etag: string }>();
+    const MAX_GZIP_CACHE = 64;
+    const COMPRESSIBLE_EXT_MIME: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.html': 'text/html; charset=utf-8',
+      '.svg': 'image/svg+xml; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.webmanifest': 'application/manifest+json; charset=utf-8',
+    };
+
+    const setStaticCacheHeaders = (res: Response, reqPath: string, mime: string) => {
+      if (reqPath.startsWith('/assets/')) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else if (mime.startsWith('image/') || reqPath.endsWith('.webmanifest')) {
+        res.setHeader('Cache-Control', 'public, max-age=604800');
+      } else {
+        res.setHeader('Cache-Control', 'no-cache');
+      }
+    };
+
+    // Async cached gzip + ETag middleware for production static assets
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      if (!String(req.headers['accept-encoding'] || '').includes('gzip')) {
+        next();
+        return;
+      }
+      let decodedPath = req.path;
+      try {
+        decodedPath = decodeURIComponent(req.path);
+      } catch {
+        next();
+        return;
+      }
+      if (decodedPath.includes('\0') || decodedPath.includes('..')) {
+        next();
+        return;
+      }
+      const ext = path.extname(decodedPath).toLowerCase();
+      const mime = COMPRESSIBLE_EXT_MIME[ext];
+      if (!mime) {
+        next();
+        return;
+      }
+      const relPath = decodedPath.replace(/^\/+/, '');
+      if (relPath.split('/').some((seg) => seg.startsWith('.'))) {
+        next();
+        return;
+      }
+      const fullPath = path.resolve(distDir, relPath);
+      if (!fullPath.startsWith(distDir + path.sep)) {
+        next();
+        return;
+      }
+
+      const cached = gzipCache.get(fullPath);
+      if (cached) {
+        gzipCache.delete(fullPath);
+        gzipCache.set(fullPath, cached);
+        res.setHeader('ETag', cached.etag);
+        res.setHeader('Vary', 'Accept-Encoding');
+        setStaticCacheHeaders(res, decodedPath, cached.mime);
+        if (req.headers['if-none-match'] === cached.etag) {
+          res.status(304).end();
+          return;
+        }
+        res.setHeader('Content-Type', cached.mime);
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(cached.buf.length));
+        res.end(req.method === 'HEAD' ? undefined : cached.buf);
+        return;
+      }
+
+      void (async () => {
+        try {
+          const realPath = await fs.promises.realpath(fullPath);
+          if (!realPath.startsWith(realDistDir + path.sep)) {
+            next();
+            return;
+          }
+          const stat = await fs.promises.stat(realPath);
+          if (!stat.isFile() || stat.size < 1024 || stat.size > 5_000_000) {
+            next();
+            return;
+          }
+          const raw = await fs.promises.readFile(realPath);
+          const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+          const compressed = await new Promise<Buffer>((resolve, reject) => {
+            zlib.gzip(raw, { level: 6 }, (err, out) => (err ? reject(err) : resolve(out)));
+          });
+          if (gzipCache.size >= MAX_GZIP_CACHE) {
+            const oldestKey = gzipCache.keys().next().value;
+            if (oldestKey) gzipCache.delete(oldestKey);
+          }
+          gzipCache.set(fullPath, { buf: compressed, mime, etag });
+          if (res.headersSent) return;
+          res.setHeader('ETag', etag);
+          res.setHeader('Vary', 'Accept-Encoding');
+          setStaticCacheHeaders(res, decodedPath, mime);
+          if (req.headers['if-none-match'] === etag) {
+            res.status(304).end();
+            return;
+          }
+          res.setHeader('Content-Type', mime);
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Length', String(compressed.length));
+          res.end(req.method === 'HEAD' ? undefined : compressed);
+        } catch {
+          next();
+        }
+      })();
+    });
+
     app.use(
       '/assets',
       express.static(path.join(distDir, 'assets'), {
         maxAge: '365d',
         immutable: true,
+        dotfiles: 'deny',
       }),
     );
     app.use(
       express.static(distDir, {
-        maxAge: '1h',
+        maxAge: '7d',
+        dotfiles: 'deny',
         setHeaders: (res, filePath) => {
           if (filePath.endsWith('index.html')) {
             res.setHeader('Cache-Control', 'no-cache');
+          } else if (/\.(?:json|webmanifest)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
           }
         },
       }),

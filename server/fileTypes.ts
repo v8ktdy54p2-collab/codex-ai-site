@@ -120,13 +120,84 @@ export const FILE_FORMAT_META: Record<GeneratedFileFormat, FormatMeta> = {
 export const ALL_GENERATED_FORMATS = Object.keys(FILE_FORMAT_META) as GeneratedFileFormat[];
 
 export type FileThemeId =
+  | 'terracotta'
+  | 'cinnamon'
+  | 'rust'
+  | 'sand'
+  | 'espresso'
+  | 'mahogany'
+  | 'crimson'
+  | 'ruby'
+  | 'rosewood'
+  | 'burgundy'
+  | 'coral'
+  | 'blush'
+  | 'fuchsia'
+  | 'sunset'
+  | 'apricot'
+  | 'amber'
+  | 'saffron'
+  | 'honey'
+  | 'copper'
+  | 'emerald'
+  | 'sage'
+  | 'olive'
+  | 'forest'
+  | 'mint'
+  | 'matcha'
+  | 'jade'
+  | 'lavender'
+  | 'plum'
+  | 'violet'
+  | 'amethyst'
+  | 'orchid'
+  | 'arctic'
+  | 'lagoon'
+  | 'petrol'
+  | 'gold'
+  | 'champagne'
+  | 'noir'
+  | 'obsidian'
+  | 'graphite'
+  | 'minimal'
   | 'ocean'
   | 'midnight'
-  | 'emerald'
-  | 'sunset'
   | 'corporate'
-  | 'minimal'
   | 'royal';
+
+export type SlideTransitionStyle = 'smooth' | 'dynamic' | 'editorial' | 'energetic' | 'minimal';
+
+export type SlideAnimationStyle = 'cascade' | 'subtle' | 'zoom' | 'slide';
+
+export type PresentationFontStyle =
+  | 'modern'
+  | 'editorial'
+  | 'geometric'
+  | 'executive'
+  | 'classic'
+  | 'clean_sans'
+  | 'humanist'
+  | 'refined';
+
+export type PresentationDesignStyle =
+  | 'editorial'
+  | 'modern_clean'
+  | 'bold_geometric'
+  | 'executive'
+  | 'minimalist'
+  | 'gradient_aurora'
+  | 'ribbon_classic'
+  | 'dark_studio';
+
+export type PresentationCoverStyle =
+  | 'left_fade'
+  | 'split_right'
+  | 'editorial_bottom'
+  | 'centered_minimal'
+  | 'diagonal_sweep'
+  | 'corner_accent';
+
+export type PresentationBulletStyle = 'dot' | 'bar' | 'square' | 'number' | 'pill';
 
 export type VisualMotif =
   | 'abstract'
@@ -253,6 +324,14 @@ export interface PresentationSpec {
   date?: string;
   theme?: FileThemeId;
   visualMotif?: VisualMotif;
+  styleId?: number; // 1..1200 procedural style preset
+  designStyle?: PresentationDesignStyle;
+  coverStyle?: PresentationCoverStyle;
+  bulletStyle?: PresentationBulletStyle;
+  accentHueShift?: number;
+  transitionStyle?: SlideTransitionStyle;
+  animationStyle?: SlideAnimationStyle;
+  fontStyle?: PresentationFontStyle;
   slides: SlideItem[];
   footer?: string;
 }

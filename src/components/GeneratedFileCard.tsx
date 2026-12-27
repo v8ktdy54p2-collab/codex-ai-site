@@ -186,19 +186,24 @@ export const GeneratedFileCard = memo(function GeneratedFileCard({
   const unitLabel = getUnitLabel(file.format, file.pageCount);
   const downloadHref = buildFileDownloadUrl(file);
   const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const handleDownload = async () => {
     setDownloading(true);
+    setDownloadError(null);
     try {
       const res = await fetch(downloadHref, { credentials: 'include' });
       if (!res.ok) {
-        // Fallback direct anchor
-        const a = document.createElement('a');
-        a.href = downloadHref;
-        a.download = file.filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        let msg = 'Не удалось скачать файл. Попробуйте обновить страницу или запросить файл снова.';
+        try {
+          const errData = (await res.json()) as { error?: unknown };
+          if (typeof errData?.error === 'string' && errData.error.trim()) {
+            msg = errData.error.trim();
+          }
+        } catch {
+          // keep default message
+        }
+        setDownloadError(msg);
         return;
       }
       const blob = await res.blob();
@@ -211,12 +216,7 @@ export const GeneratedFileCard = memo(function GeneratedFileCard({
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
     } catch {
-      const a = document.createElement('a');
-      a.href = downloadHref;
-      a.download = file.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      setDownloadError('Сбой соединения при скачивании файла. Проверьте интернет и попробуйте ещё раз.');
     } finally {
       setDownloading(false);
     }
@@ -305,6 +305,11 @@ export const GeneratedFileCard = memo(function GeneratedFileCard({
           </button>
         </div>
       </div>
+      {downloadError && (
+        <p className="mt-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          {downloadError}
+        </p>
+      )}
     </motion.div>
   );
 });

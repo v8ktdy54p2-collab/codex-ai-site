@@ -14,14 +14,29 @@ import type {
   FileThemeId,
   GeneratedFileFormat,
   GeneratedFileMetadata,
+  PresentationBulletStyle,
+  PresentationCoverStyle,
+  PresentationDesignStyle,
+  PresentationFontStyle,
   PresentationSpec,
   RawFileSpec,
+  SlideAnimationStyle,
+  SlideTransitionStyle,
   SpreadsheetSpec,
   StoredGeneratedFileRecord,
   VisualMotif,
 } from './fileTypes.ts';
 import { FILE_FORMAT_META, isValidFormat } from './fileTypes.ts';
-import { inferMotifFromText } from './fileVisuals.ts';
+import {
+  ALL_THEME_IDS,
+  PRESENTATION_BULLET_STYLES,
+  PRESENTATION_COVER_STYLES,
+  PRESENTATION_DESIGN_STYLES,
+  PRESENTATION_FONT_STYLES,
+  PRESENTATION_STYLE_COUNT,
+  getPresentationStylePreset,
+  inferMotifFromText,
+} from './fileVisuals.ts';
 
 export interface PreviousFileRef {
   id: string;
@@ -38,15 +53,29 @@ export interface DetectedFileIntent {
   targetFile?: StoredGeneratedFileRecord;
 }
 
-const VALID_THEMES: FileThemeId[] = [
-  'ocean',
-  'midnight',
-  'emerald',
-  'sunset',
-  'corporate',
+const VALID_THEMES: FileThemeId[] = ALL_THEME_IDS;
+
+const NON_BLUE_ROTATION_THEMES: FileThemeId[] = ALL_THEME_IDS.filter(
+  (id) => !['ocean', 'midnight', 'corporate', 'royal'].includes(id),
+);
+
+const VALID_TRANSITION_STYLES: SlideTransitionStyle[] = [
+  'smooth',
+  'dynamic',
+  'editorial',
+  'energetic',
   'minimal',
-  'royal',
 ];
+
+const VALID_ANIMATION_STYLES: SlideAnimationStyle[] = ['cascade', 'subtle', 'zoom', 'slide'];
+
+const VALID_FONT_STYLES: PresentationFontStyle[] = PRESENTATION_FONT_STYLES;
+
+const VALID_DESIGN_STYLES: PresentationDesignStyle[] = PRESENTATION_DESIGN_STYLES;
+
+const VALID_COVER_STYLES: PresentationCoverStyle[] = PRESENTATION_COVER_STYLES;
+
+const VALID_BULLET_STYLES: PresentationBulletStyle[] = PRESENTATION_BULLET_STYLES;
 
 const VALID_MOTIFS: VisualMotif[] = [
   'abstract',
@@ -345,11 +374,168 @@ function parseJsonObjectLoose(raw: string): Record<string, unknown> | null {
   return null;
 }
 
-function normalizeTheme(raw: unknown): FileThemeId {
+function hashThemeSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+function extractExplicitStyleId(text: string): number | undefined {
+  const m = /(?:стиль|style)\s*#?\s*(\d{1,4})/iu.exec(text || '');
+  if (!m) return undefined;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num < 1) return undefined;
+  return Math.max(1, Math.min(PRESENTATION_STYLE_COUNT, Math.round(num)));
+}
+
+function inferExplicitThemeFromText(text: string): FileThemeId | null {
+  const lower = (text || '').toLowerCase();
+  if (/кориц|cinnamon/.test(lower)) return 'cinnamon';
+  if (/ржав|rust/.test(lower)) return 'rust';
+  if (/песоч|песок|дюна|беж|\bsand\b|beige/.test(lower)) return 'sand';
+  if (/эспрессо|латте|кофейн|кофе|espresso|coffee/.test(lower)) return 'espresso';
+  if (/красн\S*\s+дерев|махагон|mahogany/.test(lower)) return 'mahogany';
+  if (/рубин|ruby/.test(lower)) return 'ruby';
+  if (/пыльн\S*\s+роз|розовое?\s+дерев|rosewood/.test(lower)) return 'rosewood';
+  if (/бордо|вишн|винн|burgundy|merlot/.test(lower)) return 'burgundy';
+  if (/алый|алы[йе]|красн(?:ая|ый|ое|ые|ой|ом|ым|ую|ых)|crimson|\bred\b/.test(lower)) return 'crimson';
+  if (/терракот|глинян|кирпич|охр|terracotta/.test(lower)) return 'terracotta';
+  if (/пудр|нежно-?роз|blush/.test(lower)) return 'blush';
+  if (/фукси|маджент|малин|fuchsia|magenta/.test(lower)) return 'fuchsia';
+  if (/корал|розов|coral|pink/.test(lower)) return 'coral';
+  if (/абрикос|персик|apricot|peach/.test(lower)) return 'apricot';
+  if (/оранж|закат|апельсин|мандарин|sunset|orange/.test(lower)) return 'sunset';
+  if (/шафран|saffron/.test(lower)) return 'saffron';
+  if (/медов|мёд|\bмед\b|honey/.test(lower)) return 'honey';
+  if (/медн|медь|copper|bronze|бронз/.test(lower)) return 'copper';
+  if (/жёлт|желт|янтар|горчич|amber|yellow/.test(lower)) return 'amber';
+  if (/шампан|кремов|champagne/.test(lower)) return 'champagne';
+  if (/золот|премиум|люкс|лакшер|роскош|gold|luxury/.test(lower)) return 'gold';
+  if (/оливк|хаки|olive/.test(lower)) return 'olive';
+  if (/хвойн|лесн|forest/.test(lower)) return 'forest';
+  if (/мятн|мята|\bmint\b/.test(lower)) return 'mint';
+  if (/матч|matcha/.test(lower)) return 'matcha';
+  if (/нефрит|jade/.test(lower)) return 'jade';
+  if (/шалф|пастельн\S*\s+зел|sage/.test(lower)) return 'sage';
+  if (/зелен|зелён|изумруд|эколог|emerald|green/.test(lower)) return 'emerald';
+  if (/лагун|lagoon/.test(lower)) return 'lagoon';
+  if (/петрол|petrol/.test(lower)) return 'petrol';
+  if (/бирюз|тиффани|аква|арктик|морск\S*\s+волн|teal|turquoise|arctic/.test(lower)) return 'arctic';
+  if (/сливов|слива|plum/.test(lower)) return 'plum';
+  if (/аметист|amethyst/.test(lower)) return 'amethyst';
+  if (/орхиде|orchid/.test(lower)) return 'orchid';
+  if (/ультрафиолет|фиолет|пурпур|violet|purple/.test(lower)) return 'violet';
+  if (/лаванд|сирен|лилов|lavender/.test(lower)) return 'lavender';
+  if (/индиго|королевск|royal|indigo/.test(lower)) return 'royal';
+  if (/обсидиан|obsidian/.test(lower)) return 'obsidian';
+  if (/графит|лайм|graphite/.test(lower)) return 'graphite';
+  if (/чёрн|черн|тёмн|темн|неон|дарк|нуар|noir|dark\s*mode/.test(lower)) return 'noir';
+  if (/миним|чб|ч\/б|монохром|черно-?бел|чёрно-?бел|бел(?:ая|ый|ое|ые)|minimal|monochrome/.test(lower)) return 'minimal';
+  if (/син(?:яя|ий|ее|ие|ей|ем|им|юю|их)|голуб|небес|океан|\bblue\b|ocean/.test(lower)) {
+    return /бизнес|корпорат|отчет|отчёт|corporate/.test(lower) ? 'corporate' : 'ocean';
+  }
+  return null;
+}
+
+function inferThemeFromContext(text: string, motif: VisualMotif): FileThemeId {
+  const explicit = inferExplicitThemeFromText(text);
+  if (explicit) return explicit;
+
+  const lower = (text || '').toLowerCase();
+  const seed = hashThemeSeed(`${motif}:${text}`);
+  if (/кулинар|еда|кофе|ресторан|кафе|интерьер|архитект|керам|дизайн|путешеств|туризм/.test(lower)) {
+    const picks: FileThemeId[] = ['terracotta', 'cinnamon', 'espresso', 'sand', 'apricot', 'rust'];
+    return picks[seed % picks.length];
+  }
+  if (/мода|красот|бьюти|космет/.test(lower)) {
+    const picks: FileThemeId[] = ['coral', 'blush', 'rosewood', 'fuchsia', 'orchid'];
+    return picks[seed % picks.length];
+  }
+  if (/люкс|ювелир|премиум|истори|искусств|музей|вино|театр|литератур|классик/.test(lower)) {
+    const picks: FileThemeId[] = ['gold', 'champagne', 'crimson', 'burgundy', 'ruby', 'mahogany'];
+    return picks[seed % picks.length];
+  }
+  if (/психолог|медитац|сон|креатив|творчеств|музык|подкаст|бренд/.test(lower)) {
+    const picks: FileThemeId[] = ['lavender', 'plum', 'amethyst', 'orchid', 'violet'];
+    return picks[seed % picks.length];
+  }
+  if (/стартап|маркетинг|продаж|реклам|продвижен|smm|запуск/.test(lower)) {
+    const picks: FileThemeId[] = ['coral', 'sunset', 'amber', 'saffron', 'fuchsia', 'honey'];
+    return picks[seed % picks.length];
+  }
+
+  switch (motif) {
+    case 'nature':
+    case 'health':
+      return (['emerald', 'sage', 'olive', 'forest', 'mint', 'matcha', 'jade', 'arctic'] as FileThemeId[])[seed % 8];
+    case 'education':
+      return (['amber', 'terracotta', 'sage', 'cinnamon', 'honey', 'sand', 'jade'] as FileThemeId[])[seed % 7];
+    case 'finance':
+    case 'analytics':
+      return (['gold', 'emerald', 'amber', 'crimson', 'petrol', 'burgundy', 'copper'] as FileThemeId[])[seed % 7];
+    case 'space':
+    case 'ai':
+    case 'tech':
+      return (['noir', 'obsidian', 'graphite', 'violet', 'arctic', 'lagoon', 'amethyst', 'petrol'] as FileThemeId[])[seed % 8];
+    case 'rocket':
+      return (['coral', 'sunset', 'fuchsia', 'rust', 'noir', 'emerald', 'saffron'] as FileThemeId[])[seed % 7];
+    case 'business':
+      return (['amber', 'crimson', 'emerald', 'terracotta', 'mahogany', 'petrol', 'copper', 'champagne'] as FileThemeId[])[seed % 8];
+    default:
+      return NON_BLUE_ROTATION_THEMES[seed % NON_BLUE_ROTATION_THEMES.length];
+  }
+}
+
+function normalizeTheme(raw: unknown, fallbackTheme: FileThemeId = 'terracotta'): FileThemeId {
   if (typeof raw === 'string' && VALID_THEMES.includes(raw as FileThemeId)) {
     return raw as FileThemeId;
   }
-  return 'ocean';
+  return fallbackTheme;
+}
+
+function normalizeTransitionStyle(raw: unknown): SlideTransitionStyle | undefined {
+  if (typeof raw === 'string' && VALID_TRANSITION_STYLES.includes(raw as SlideTransitionStyle)) {
+    return raw as SlideTransitionStyle;
+  }
+  return undefined;
+}
+
+function normalizeAnimationStyle(raw: unknown): SlideAnimationStyle | undefined {
+  if (typeof raw === 'string' && VALID_ANIMATION_STYLES.includes(raw as SlideAnimationStyle)) {
+    return raw as SlideAnimationStyle;
+  }
+  return undefined;
+}
+
+function normalizeFontStyle(raw: unknown): PresentationFontStyle | undefined {
+  if (typeof raw === 'string' && VALID_FONT_STYLES.includes(raw as PresentationFontStyle)) {
+    return raw as PresentationFontStyle;
+  }
+  return undefined;
+}
+
+function normalizeDesignStyle(raw: unknown): PresentationDesignStyle | undefined {
+  if (typeof raw === 'string' && VALID_DESIGN_STYLES.includes(raw as PresentationDesignStyle)) {
+    return raw as PresentationDesignStyle;
+  }
+  return undefined;
+}
+
+function normalizeCoverStyle(raw: unknown): PresentationCoverStyle | undefined {
+  if (typeof raw === 'string' && VALID_COVER_STYLES.includes(raw as PresentationCoverStyle)) {
+    return raw as PresentationCoverStyle;
+  }
+  return undefined;
+}
+
+function normalizeBulletStyle(raw: unknown): PresentationBulletStyle | undefined {
+  if (typeof raw === 'string' && VALID_BULLET_STYLES.includes(raw as PresentationBulletStyle)) {
+    return raw as PresentationBulletStyle;
+  }
+  return undefined;
 }
 
 function normalizeMotif(raw: unknown, title: string): VisualMotif {
@@ -385,15 +571,24 @@ function evaluateSimpleFormula(
   );
   if (rangeFn) {
     const fn = rangeFn[1];
-    const c1 = colLetterToIndex(rangeFn[2]);
+    const c1 = Math.min(200, Math.max(0, colLetterToIndex(rangeFn[2])));
     const r1 = Number(rangeFn[3]);
-    const c2 = colLetterToIndex(rangeFn[4]);
+    const c2 = Math.min(200, Math.max(0, colLetterToIndex(rangeFn[4])));
     const r2 = Number(rangeFn[5]);
+    if (!Number.isFinite(r1) || !Number.isFinite(r2)) return undefined;
+    const minCol = Math.min(c1, c2);
+    const maxCol = Math.max(c1, c2);
+    const minRow = Math.max(1, Math.min(r1, r2));
+    const maxRow = Math.min(10000, Math.max(r1, r2));
     const vals: number[] = [];
-    for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++) {
+    let visited = 0;
+    const MAX_VISITED_CELLS = 5000;
+    for (let r = minRow; r <= maxRow && visited < MAX_VISITED_CELLS; r++) {
       const row = allRowsByExcelRow.get(r);
       if (!row) continue;
-      for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) {
+      const effectiveMaxCol = Math.min(maxCol, row.length - 1);
+      for (let c = minCol; c <= effectiveMaxCol && visited < MAX_VISITED_CELLS; c++) {
+        visited += 1;
         const cell = row[c];
         if (typeof cell === 'number' && Number.isFinite(cell)) vals.push(cell);
         else if (cell && typeof cell === 'object' && 'cached' in cell && typeof cell.cached === 'number') {
@@ -652,7 +847,11 @@ function normalizeSpreadsheetBlueprint(raw: Record<string, unknown>, fallbackTit
   };
 }
 
-function normalizePresentationBlueprint(raw: Record<string, unknown>, fallbackTitle: string): PresentationSpec {
+function normalizePresentationBlueprint(
+  raw: Record<string, unknown>,
+  fallbackTitle: string,
+  userText = '',
+): PresentationSpec {
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : fallbackTitle;
   const rawSlides = Array.isArray(raw.slides) ? raw.slides : [];
   const validLayouts = new Set([
@@ -786,17 +985,57 @@ function normalizePresentationBlueprint(raw: Record<string, unknown>, fallbackTi
     });
   }
 
+  const subtitle = typeof raw.subtitle === 'string' ? raw.subtitle : undefined;
+  const visualMotif = normalizeMotif(raw.visualMotif, `${title} ${subtitle ?? ''} ${userText}`);
+  const explicitStyleId = extractExplicitStyleId(userText);
+  const rawStyleId =
+    typeof raw.styleId === 'number' && Number.isFinite(raw.styleId) && raw.styleId >= 1
+      ? Math.max(1, Math.min(PRESENTATION_STYLE_COUNT, Math.round(raw.styleId)))
+      : undefined;
+  const styleId =
+    explicitStyleId ??
+    rawStyleId ??
+    1 + (hashThemeSeed(`${userText}:${title}:${subtitle ?? ''}`) % PRESENTATION_STYLE_COUNT);
+  const preset = getPresentationStylePreset(styleId);
+
+  const explicitUserTheme = inferExplicitThemeFromText(userText);
+  const rawTheme =
+    typeof raw.theme === 'string' && VALID_THEMES.includes(raw.theme as FileThemeId)
+      ? (raw.theme as FileThemeId)
+      : undefined;
+  const rawIsBlue = rawTheme ? ['ocean', 'midnight', 'corporate', 'royal'].includes(rawTheme) : false;
+  const theme: FileThemeId = explicitUserTheme
+    ? explicitUserTheme
+    : explicitStyleId
+      ? preset.themeId
+      : rawTheme && !rawIsBlue
+        ? rawTheme
+        : preset.themeId;
+
+  const rawHueShift =
+    typeof raw.accentHueShift === 'number' && Number.isFinite(raw.accentHueShift)
+      ? Math.max(-24, Math.min(24, Math.round(raw.accentHueShift)))
+      : undefined;
+
   return {
     kind: 'presentation',
     title,
-    subtitle: typeof raw.subtitle === 'string' ? raw.subtitle : undefined,
+    subtitle,
     author: typeof raw.author === 'string' ? raw.author : 'Codex AI',
     date:
       typeof raw.date === 'string'
         ? raw.date
         : new Intl.DateTimeFormat('ru-RU', { dateStyle: 'long' }).format(new Date()),
-    theme: normalizeTheme(raw.theme),
-    visualMotif: normalizeMotif(raw.visualMotif, `${title} ${String(raw.subtitle ?? '')}`),
+    theme,
+    visualMotif,
+    styleId,
+    designStyle: normalizeDesignStyle(raw.designStyle) ?? preset.designStyle,
+    coverStyle: normalizeCoverStyle(raw.coverStyle) ?? preset.coverStyle,
+    bulletStyle: normalizeBulletStyle(raw.bulletStyle) ?? preset.bulletStyle,
+    accentHueShift: rawHueShift ?? (explicitUserTheme ? 0 : preset.hueShift),
+    transitionStyle: normalizeTransitionStyle(raw.transitionStyle) ?? preset.transitionStyle,
+    animationStyle: normalizeAnimationStyle(raw.animationStyle) ?? preset.animationStyle,
+    fontStyle: normalizeFontStyle(raw.fontStyle) ?? preset.fontStyle,
     slides,
     footer: typeof raw.footer === 'string' ? raw.footer : title.slice(0, 60),
   };
@@ -947,37 +1186,55 @@ function buildBlueprintPrompt(
 ): { system: string; prompt: string } {
   const category = FILE_FORMAT_META[primaryFormat].category;
 
+  const themeListStr = ALL_THEME_IDS.join(' | ');
   let schemaGuide = '';
   if (category === 'presentation') {
     schemaGuide = `Верни СТРОГО валидный JSON-объект следующей структуры:
 {
   "filename": "короткое_понятное_имя_на_русском_без_расширения",
-  "summary": "1-2 предложения на русском: что внутри презентации и что изменилось (если это правка)",
+  "summary": "1-2 предложения на русском: выбранный стиль/номер, палитра, макет обложки, шрифты и что внутри презентации",
   "blueprint": {
     "kind": "presentation",
-    "title": "Заголовок презентации",
+    "title": "Сильный короткий заголовок презентации",
     "subtitle": "Ёмкий подзаголовок",
     "author": "Codex AI",
-    "theme": "ocean | midnight | emerald | sunset | corporate | minimal | royal",
+    "styleId": 1,
+    "theme": "${themeListStr}",
+    "designStyle": "editorial | modern_clean | bold_geometric | executive | minimalist | gradient_aurora | ribbon_classic | dark_studio",
+    "coverStyle": "left_fade | split_right | editorial_bottom | centered_minimal | diagonal_sweep | corner_accent",
+    "bulletStyle": "dot | bar | square | number | pill",
+    "fontStyle": "modern | editorial | geometric | executive | classic | clean_sans | humanist | refined",
+    "transitionStyle": "smooth | dynamic | editorial | energetic | minimal",
+    "animationStyle": "cascade | subtle | zoom | slide",
     "visualMotif": "abstract | space | tech | ai | business | finance | nature | education | health | rocket | analytics",
     "slides": [
       { "layout": "title", "badge": "ПРЕЗЕНТАЦИЯ", "title": "...", "subtitle": "...", "notes": "Заметки докладчика" },
-      { "layout": "bullets", "badge": "ОБЗОР", "title": "...", "bullets": ["Пункт 1", "Пункт 2", "Пункт 3", "Пункт 4"] },
-      { "layout": "stats", "badge": "ЦИФРЫ", "title": "...", "stats": [{ "value": "42%", "label": "Рост", "detail": "по сравнению с прошлым годом" }] },
-      { "layout": "two_column", "title": "...", "leftTitle": "...", "leftBullets": ["..."], "rightTitle": "...", "rightBullets": ["..."] },
-      { "layout": "timeline", "title": "...", "timeline": [{ "step": "1", "title": "Этап 1", "description": "Кратко" }] },
-      { "layout": "chart", "title": "...", "chart": { "title": "...", "type": "column | bar | line | pie", "labels": ["Q1","Q2","Q3","Q4"], "series": [{ "name": "Показатель", "values": [10,20,30,45] }], "unit": "" } },
-      { "layout": "table", "title": "...", "table": { "headers": ["..."], "rows": [["..."]], "highlightLastRow": true } },
-      { "layout": "quote", "title": "Ключевая мысль", "quoteText": "...", "quoteAuthor": "..." },
-      { "layout": "closing", "badge": "ИТОГИ", "title": "Спасибо за внимание", "subtitle": "Основные выводы или контакт" }
+      { "layout": "bullets", "badge": "ОБЗОР", "title": "...", "bullets": ["Короткий тезис 10–14 слов"], "notes": "..." },
+      { "layout": "stats", "badge": "ЦИФРЫ", "title": "...", "stats": [{ "value": "42%", "label": "Рост", "detail": "к прошлому году" }], "accentStyle": "light", "notes": "..." },
+      { "layout": "two_column", "title": "...", "leftTitle": "...", "leftBullets": ["..."], "rightTitle": "...", "rightBullets": ["..."], "notes": "..." },
+      { "layout": "timeline", "title": "...", "timeline": [{ "step": "1", "title": "Этап 1", "description": "Кратко" }], "notes": "..." },
+      { "layout": "chart", "title": "...", "chart": { "title": "...", "type": "column | bar | line | pie", "labels": ["Q1","Q2","Q3","Q4"], "series": [{ "name": "Показатель", "values": [10,20,30,45] }], "unit": "" }, "notes": "..." },
+      { "layout": "table", "title": "...", "table": { "headers": ["..."], "rows": [["..."]], "highlightLastRow": true }, "notes": "..." },
+      { "layout": "quote", "title": "Ключевая мысль", "quoteText": "...", "quoteAuthor": "...", "accentStyle": "dark", "notes": "..." },
+      { "layout": "closing", "badge": "ИТОГИ", "title": "Спасибо за внимание", "subtitle": "Основные выводы или контакт", "notes": "..." }
     ]
   }
 }
-Требования:
-- Создай содержательную, визуально разнообразную презентацию на 7–10 слайдов (если пользователь не указал другое число).
-- Чередуй макеты: title, bullets, stats, two_column/comparison, timeline, chart, table, quote, closing.
-- Добавляй реалистичные графики (layout: "chart") и таблицы там, где уместно!
-- Пиши на русском языке, лаконично и по делу (без воды, не перегружай слайды текстом).`;
+Требования профессионального дизайна (1 200 уникальных стилей!):
+- НЕ повторяй одни и те же синие темы (ocean/midnight/corporate/royal) или скучный чёрно-белый minimal! Если пользователь явно не назвал цвет, выбирай свежую, богатую палитру из 44 вариантов:
+  • Тёплые/землистые/архитектура/еда: terracotta, cinnamon, rust, sand, espresso, mahogany
+  • Красные/винные/люкс: crimson, ruby, rosewood, burgundy
+  • Розовые/коралл/стартапы/креатив: coral, blush, fuchsia, sunset, apricot
+  • Янтарные/медные/бизнес: amber, saffron, honey, copper, gold, champagne
+  • Зелёные/экология/здоровье/наука: emerald, sage, olive, forest, mint, matcha, jade
+  • Фиолетовые/бренд/психология/ИИ: lavender, plum, violet, amethyst, orchid
+  • Бирюзовые/технологии: arctic, lagoon, petrol
+  • Тёмные студии: noir, obsidian, graphite
+- styleId: задай уникальное целое число от 1 до 1200 (если пользователь указал «стиль #N», используй именно N). Это комбинирует палитру с тонким сдвигом оттенка, дизайн-стиль, обложку, маркеры и шрифты.
+- РАЗНООБРАЗИЕ МАКЕТОВ И ОФОРМЛЕНИЯ: выбирай разные designStyle (editorial, modern_clean, bold_geometric, executive, minimalist, gradient_aurora, ribbon_classic, dark_studio), coverStyle (left_fade, split_right, editorial_bottom, centered_minimal, diagonal_sweep, corner_accent), bulletStyle (dot, bar, square, number, pill) и fontStyle (8 шрифтовых пар с полной кириллицей).
+- НЕ добавляй никаких тёмных наложенных квадратов или рамок — все градиенты и декоративные акценты встроены прямо в чистую графику слайда.
+- СТРУКТУРА: создай 7–10 слайдов (если пользователь не указал другое число). Чередуй макеты и добавь 1 акцентный тёмный слайд ("accentStyle": "dark") для цитаты, ключевых цифр или контраста (кроме тем noir/obsidian/graphite/gold и стиля dark_studio, где все слайды уже тёмные).
+- ЛАКОНИЧНОСТЬ: каждый пункт — 10–14 слов, не больше 5–6 пунктов на слайд. Обязательно добавляй реалистичные графики (chart), таблицы и заметки докладчика (notes). Пиши на русском языке.`;
   } else if (category === 'spreadsheet') {
     schemaGuide = `Верни СТРОГО валидный JSON-объект следующей структуры:
 {
@@ -987,7 +1244,7 @@ function buildBlueprintPrompt(
     "kind": "spreadsheet",
     "title": "Название таблицы",
     "subtitle": "Краткое описание",
-    "theme": "ocean | midnight | emerald | sunset | corporate | minimal | royal",
+    "theme": "${themeListStr}",
     "currencySymbol": "₽",
     "sheets": [
       {
@@ -1049,7 +1306,7 @@ function buildBlueprintPrompt(
     "title": "Заголовок документа",
     "subtitle": "Подзаголовок",
     "author": "Codex AI",
-    "theme": "ocean | midnight | emerald | sunset | corporate | minimal | royal",
+    "theme": "${themeListStr}",
     "visualMotif": "abstract | space | tech | ai | business | finance | nature | education | health | rocket | analytics",
     "includeHeroImage": true,
     "sections": [
@@ -1231,7 +1488,7 @@ export async function generateOrEditFiles(params: {
 
     const category = FILE_FORMAT_META[primaryFormat].category;
     if (category === 'presentation') {
-      blueprint = normalizePresentationBlueprint(rawBlueprint, fallbackTitle);
+      blueprint = normalizePresentationBlueprint(rawBlueprint, fallbackTitle, userText);
     } else if (category === 'spreadsheet') {
       blueprint = normalizeSpreadsheetBlueprint(rawBlueprint, fallbackTitle);
     } else if (primaryFormat === 'html' || primaryFormat === 'json' || primaryFormat === 'xml') {

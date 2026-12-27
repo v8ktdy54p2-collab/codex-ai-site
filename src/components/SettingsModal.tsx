@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Bot,
   Brain,
   Check,
   CheckCircle2,
@@ -58,6 +59,9 @@ import {
   subscribeTtsPlayback,
 } from '../utils/voiceAudio';
 import { MEMORY_CATEGORY_LABELS } from '../utils/chatMemory';
+const CodexAgentPanel = lazy(() =>
+  import('./CodexAgentPanel').then((mod) => ({ default: mod.CodexAgentPanel })),
+);
 import { getOrCreateVisitorId, getTabSessionId } from '../utils/localPersistence';
 import {
   auth,
@@ -173,7 +177,7 @@ export function SettingsModal({
   const [confirmClear, setConfirmClear] = useState(false);
   const [checking, setChecking] = useState(false);
 
-  const [devView, setDevView] = useState<'overview' | 'servers' | 'users' | 'character'>('overview');
+  const [devView, setDevView] = useState<'overview' | 'servers' | 'users' | 'character' | 'agent'>('overview');
   const [serverStatus, setServerStatus] = useState<AdminServerStatus | null>(null);
   const [serverLoading, setServerLoading] = useState(false);
   const [serverActionBusy, setServerActionBusy] = useState<'start' | 'stop' | 'reload' | null>(null);
@@ -913,7 +917,11 @@ export function SettingsModal({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 16, scale: 0.975 }}
             transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
-            className="flex w-full max-w-xl max-h-full sm:max-h-[90dvh] flex-col overflow-hidden rounded-t-3xl sm:rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-surface)] text-[var(--cx-text)] shadow-2xl pb-safe will-change-transform"
+            className={`flex w-full ${
+              activeTab === 'developer' && isDeveloper && devView === 'agent'
+                ? 'max-w-5xl'
+                : 'max-w-xl'
+            } max-h-full sm:max-h-[90dvh] flex-col overflow-hidden rounded-t-3xl sm:rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-surface)] text-[var(--cx-text)] shadow-2xl pb-safe will-change-transform transition-[max-width] duration-200`}
           >
             {/* Шапка */}
             <div className="flex shrink-0 items-center justify-between border-b border-[var(--cx-border)] px-4 py-3 sm:px-5 sm:py-4">
@@ -1713,7 +1721,47 @@ export function SettingsModal({
                     </div>
                     <ChevronRight className="h-4.5 w-4.5 shrink-0 text-[var(--cx-text-muted)]" />
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDevView('agent');
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[var(--cx-accent-border)] bg-[var(--cx-bg)] p-4 text-left transition-all hover:bg-[var(--cx-accent-soft)]"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] text-[var(--cx-accent-text)]">
+                        <Bot className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-[var(--cx-text)]">
+                            CODEX AGENT
+                          </span>
+                          <span className="inline-flex items-center rounded-lg border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--cx-accent-text)]">
+                            Только разработчик · ПК
+                          </span>
+                        </div>
+                        <div className="mt-0.5 text-xs text-[var(--cx-text-muted)]">
+                          Автономное управление компьютером (macOS, Windows, Linux) с подтверждением опасных действий
+                        </div>
+                      </div>
+                    </div>
+                    <ChevronRight className="h-4.5 w-4.5 shrink-0 text-[var(--cx-text-muted)]" />
+                  </button>
                 </>
+              ) : devView === 'agent' ? (
+                <Suspense
+                  fallback={
+                    <div className="py-12 text-center text-xs text-[var(--cx-text-muted)]">
+                      Загрузка CODEX AGENT...
+                    </div>
+                  }
+                >
+                  <CodexAgentPanel
+                    getAuthToken={getAuthToken}
+                    onBack={() => setDevView('overview')}
+                  />
+                </Suspense>
               ) : devView === 'character' ? (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-2">

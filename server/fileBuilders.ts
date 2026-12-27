@@ -39,11 +39,14 @@ import {
   PDF_FONT_BOLD,
   PDF_FONT_MONO,
   PDF_FONT_REGULAR,
+  getPresentationStylePreset,
   getThemePalette,
   inferMotifFromText,
   renderAccentPanelPng,
   renderChartPng,
+  renderCornerAccentCoverPng,
   renderHeroVisualPng,
+  shiftPaletteHue,
   type ThemePalette,
 } from './fileVisuals.ts';
 
@@ -68,7 +71,8 @@ function escapeHtml(val: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function parseInlineBold(text: string): Array<{ text: string; bold: boolean }> {
@@ -1056,11 +1060,369 @@ async function buildPdfDocument(spec: DocumentSpec): Promise<BuildFileResult> {
   return { buffer, pageCount: range.count, hasCharts, hasImages };
 }
 
-// ---------- PDF PRESENTATION (16:9 SLIDE DECK) BUILDER ----------
+// ---------- PRESENTATION TYPOGRAPHY, DESIGN PRESETS & OPENXML ANIMATION HELPERS ----------
+function resolvePresentationFonts(
+  theme: ThemePalette,
+  fontStyle?: PresentationSpec['fontStyle'],
+): { display: string; body: string } {
+  switch (fontStyle) {
+    case 'editorial':
+      return { display: 'Georgia', body: 'Segoe UI' };
+    case 'geometric':
+      return { display: 'Trebuchet MS', body: 'Segoe UI' };
+    case 'executive':
+      return { display: 'Cambria', body: 'Tahoma' };
+    case 'classic':
+      return { display: 'Palatino Linotype', body: 'Calibri' };
+    case 'clean_sans':
+      return { display: 'Arial', body: 'Calibri' };
+    case 'humanist':
+      return { display: 'Verdana', body: 'Tahoma' };
+    case 'refined':
+      return { display: 'Book Antiqua', body: 'Segoe UI' };
+    case 'modern':
+      return { display: 'Segoe UI', body: 'Calibri' };
+    default:
+      return { display: theme.displayFont, body: theme.bodyFont };
+  }
+}
+
+interface EffectivePresentationDesign {
+  theme: ThemePalette;
+  designStyle: NonNullable<PresentationSpec['designStyle']>;
+  coverStyle: NonNullable<PresentationSpec['coverStyle']>;
+  bulletStyle: NonNullable<PresentationSpec['bulletStyle']>;
+  fontStyle: NonNullable<PresentationSpec['fontStyle']>;
+  transitionStyle: NonNullable<PresentationSpec['transitionStyle']>;
+  animationStyle: NonNullable<PresentationSpec['animationStyle']>;
+  fonts: { display: string; body: string };
+}
+
+function resolveEffectivePresentationDesign(spec: PresentationSpec): EffectivePresentationDesign {
+  const preset =
+    typeof spec.styleId === 'number' && Number.isFinite(spec.styleId) && spec.styleId > 0
+      ? getPresentationStylePreset(spec.styleId)
+      : null;
+
+  let baseTheme = spec.theme ? getThemePalette(spec.theme) : preset?.palette || getThemePalette();
+  if (spec.theme && typeof spec.accentHueShift === 'number' && spec.accentHueShift !== 0) {
+    baseTheme = shiftPaletteHue(baseTheme, spec.accentHueShift);
+  } else if (!spec.theme && preset) {
+    baseTheme = preset.palette;
+  }
+
+  const designStyle = spec.designStyle || preset?.designStyle || (baseTheme.isDarkSlides ? 'dark_studio' : 'modern_clean');
+  const coverStyle = spec.coverStyle || preset?.coverStyle || 'left_fade';
+  const bulletStyle = spec.bulletStyle || preset?.bulletStyle || 'dot';
+  const fontStyle = spec.fontStyle || preset?.fontStyle || baseTheme.fontStyle;
+  const transitionStyle = spec.transitionStyle || preset?.transitionStyle || baseTheme.defaultTransition;
+  const animationStyle = spec.animationStyle || preset?.animationStyle || baseTheme.defaultAnimation;
+
+  // Apply full dark studio palette cleanly when requested on a light base palette
+  const theme: ThemePalette =
+    designStyle === 'dark_studio' && !baseTheme.isDarkSlides
+      ? {
+          ...baseTheme,
+          bgLight: baseTheme.bgDark,
+          surface: '1B1D24',
+          surfaceAlt: '242731',
+          border: '353947',
+          textDark: 'F4F4F5',
+          textMuted: 'A1A1AA',
+          textLight: 'FAFAFA',
+          isDarkSlides: true,
+        }
+      : baseTheme;
+
+  return {
+    theme,
+    designStyle,
+    coverStyle,
+    bulletStyle,
+    fontStyle,
+    transitionStyle,
+    animationStyle,
+    fonts: resolvePresentationFonts(theme, fontStyle),
+  };
+}
+
+const STATIC_SLIDE_OBJECT_NAMES = new Set([
+  'codex-bg',
+  'codex-scrim',
+  'codex-side',
+  'codex-topbar',
+  'codex-footer',
+  'codex-pagenum',
+  'codex-decor',
+]);
+
+interface AnimatedShapeRef {
+  id: number;
+  name: string;
+  tag: 'sp' | 'pic' | 'graphicFrame';
+}
+
+function extractSlideShapes(slideXml: string): AnimatedShapeRef[] {
+  const results: AnimatedShapeRef[] = [];
+  const blockRe = /<p:(sp|pic|graphicFrame)(?:\s[^>]*)?>([\s\S]*?)<\/p:\1>/g;
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(slideXml)) !== null) {
+    const tag = m[1] as 'sp' | 'pic' | 'graphicFrame';
+    const body = m[2];
+    const cNvPrMatch = /<p:cNvPr\s+([^>]+?)\/?\s*>/.exec(body);
+    if (!cNvPrMatch) continue;
+    const attrs = cNvPrMatch[1];
+    const idMatch = /\bid="(\d+)"/.exec(attrs);
+    const nameMatch = /\bname="([^"]*)"/.exec(attrs);
+    if (!idMatch) continue;
+    const id = Number(idMatch[1]);
+    if (!Number.isFinite(id) || id <= 0) continue;
+    const name = nameMatch ? nameMatch[1] : '';
+    results.push({ id, name, tag });
+  }
+  return results;
+}
+
+function getTransitionInnerXml(
+  style: NonNullable<PresentationSpec['transitionStyle']>,
+  slideIndex: number,
+  isCoverOrClosing: boolean,
+): string {
+  if (isCoverOrClosing && style !== 'minimal') {
+    return slideIndex === 0 ? '<p:fade thruBlk="0"/>' : '<p:cover dir="l"/>';
+  }
+  switch (style) {
+    case 'dynamic': {
+      const cycle = [
+        '<p:push dir="l"/>',
+        '<p:split orient="vert" dir="out"/>',
+        '<p:wipe dir="l"/>',
+        '<p:cover dir="l"/>',
+      ];
+      return cycle[slideIndex % cycle.length];
+    }
+    case 'editorial': {
+      const cycle = [
+        '<p:fade thruBlk="0"/>',
+        '<p:wipe dir="l"/>',
+        '<p:split orient="horz" dir="out"/>',
+      ];
+      return cycle[slideIndex % cycle.length];
+    }
+    case 'energetic': {
+      const cycle = [
+        '<p:push dir="u"/>',
+        '<p:cover dir="l"/>',
+        '<p:randomBar orient="horz"/>',
+        '<p:wipe dir="r"/>',
+      ];
+      return cycle[slideIndex % cycle.length];
+    }
+    case 'minimal':
+      return '<p:fade thruBlk="0"/>';
+    case 'smooth':
+    default: {
+      const cycle = [
+        '<p:fade thruBlk="0"/>',
+        '<p:wipe dir="l"/>',
+        '<p:cover dir="l"/>',
+      ];
+      return cycle[slideIndex % cycle.length];
+    }
+  }
+}
+
+function getAnimationEffect(
+  style: NonNullable<PresentationSpec['animationStyle']>,
+  shapeName: string,
+  animIdx: number,
+): { filter: string; presetId: number; presetSubtype: number; dur: number } {
+  if (shapeName === 'codex-divider') {
+    return { filter: 'wipe(right)', presetId: 22, presetSubtype: 8, dur: 420 };
+  }
+  if (shapeName === 'codex-timeline-line') {
+    return { filter: 'wipe(right)', presetId: 22, presetSubtype: 8, dur: 520 };
+  }
+  if (shapeName === 'codex-badge') {
+    return { filter: 'fade', presetId: 10, presetSubtype: 0, dur: 320 };
+  }
+  if (shapeName === 'codex-chart' || shapeName === 'codex-table') {
+    return style === 'zoom'
+      ? { filter: 'box(out)', presetId: 16, presetSubtype: 0, dur: 540 }
+      : { filter: 'wipe(up)', presetId: 22, presetSubtype: 4, dur: 540 };
+  }
+  switch (style) {
+    case 'subtle':
+      return { filter: 'fade', presetId: 10, presetSubtype: 0, dur: 420 };
+    case 'zoom':
+      return animIdx % 2 === 0
+        ? { filter: 'box(out)', presetId: 16, presetSubtype: 0, dur: 440 }
+        : { filter: 'fade', presetId: 10, presetSubtype: 0, dur: 400 };
+    case 'slide':
+      return shapeName.startsWith('codex-card-') || shapeName.startsWith('codex-stat-') || shapeName.startsWith('codex-step-')
+        ? { filter: 'wipe(up)', presetId: 22, presetSubtype: 4, dur: 460 }
+        : { filter: 'wipe(right)', presetId: 22, presetSubtype: 8, dur: 440 };
+    case 'cascade':
+    default: {
+      if (shapeName === 'codex-title') {
+        return { filter: 'wipe(right)', presetId: 22, presetSubtype: 8, dur: 460 };
+      }
+      if (shapeName.startsWith('codex-stat-') || shapeName.startsWith('codex-card-') || shapeName.startsWith('codex-step-')) {
+        return { filter: 'wipe(up)', presetId: 22, presetSubtype: 4, dur: 440 };
+      }
+      return { filter: 'fade', presetId: 10, presetSubtype: 0, dur: 420 };
+    }
+  }
+}
+
+function getAnimationRoleRank(name: string): number {
+  if (name === 'codex-badge') return 1;
+  if (name === 'codex-title') return 2;
+  if (name === 'codex-divider') return 3;
+  if (name === 'codex-subtitle') return 4;
+  if (name === 'codex-timeline-line') return 4;
+  if (name === 'codex-quote-mark') return 4;
+  if (name === 'codex-body' || name === 'codex-quote' || name === 'codex-chart' || name === 'codex-table') return 5;
+  if (name.startsWith('codex-card-') || name.startsWith('codex-stat-') || name.startsWith('codex-step-')) {
+    const num = Number(name.split('-')[2]);
+    return 10 + (Number.isFinite(num) ? num : 0);
+  }
+  if (name === 'codex-quote-author') return 25;
+  if (name === 'codex-meta') return 30;
+  return 20;
+}
+
+function buildTimingXml(
+  shapes: AnimatedShapeRef[],
+  animationStyle: NonNullable<PresentationSpec['animationStyle']>,
+): string {
+  const foreground = shapes
+    .filter((s) => !STATIC_SLIDE_OBJECT_NAMES.has(s.name))
+    .map((s, originalIdx) => ({ s, originalIdx, rank: getAnimationRoleRank(s.name) }))
+    .sort((a, b) => a.rank - b.rank || a.originalIdx - b.originalIdx)
+    .map((x) => x.s);
+
+  if (foreground.length === 0) return '';
+
+  let nextId = 4;
+  const stepDelay = animationStyle === 'subtle' ? 95 : 115;
+  const effectPars: string[] = [];
+  const bldEntries: string[] = [];
+
+  // Group shapes with identical codex-card-N / codex-stat-N / codex-step-N prefix so each card animates together
+  const groupDelayMap = new Map<string, number>();
+  let currentStep = 0;
+
+  foreground.forEach((shape, idx) => {
+    const groupMatch = /^(codex-(?:card|stat|step)-\d+)$/.exec(shape.name);
+    let delay: number;
+    if (groupMatch) {
+      const key = groupMatch[1];
+      if (groupDelayMap.has(key)) {
+        delay = groupDelayMap.get(key)!;
+      } else {
+        delay = currentStep * stepDelay;
+        groupDelayMap.set(key, delay);
+        currentStep += 1;
+      }
+    } else {
+      delay = currentStep * stepDelay;
+      currentStep += 1;
+    }
+    // Cap total intro cascade so slides feel crisp and responsive
+    const clampedDelay = Math.min(delay, 1600);
+
+    const eff = getAnimationEffect(animationStyle, shape.name, idx);
+    const parId = nextId++;
+    const setId = nextId++;
+    const animId = nextId++;
+    const nodeType = idx === 0 ? 'afterEffect' : 'withEffect';
+
+    effectPars.push(`<p:par><p:cTn id="${parId}" presetID="${eff.presetId}" presetClass="entr" presetSubtype="${eff.presetSubtype}" fill="hold" grpId="0" nodeType="${nodeType}"><p:stCondLst><p:cond delay="${clampedDelay}"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="${setId}" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="${shape.id}"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set><p:animEffect transition="in" filter="${eff.filter}"><p:cBhvr><p:cTn id="${animId}" dur="${eff.dur}"/><p:tgtEl><p:spTgt spid="${shape.id}"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par>`);
+
+    if (shape.tag === 'sp') {
+      bldEntries.push(`<p:bldP spid="${shape.id}" grpId="0"/>`);
+    }
+  });
+
+  const bldLstXml = bldEntries.length > 0 ? `<p:bldLst>${bldEntries.join('')}</p:bldLst>` : '';
+
+  return `<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="3" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>${effectPars.join('')}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst>${bldLstXml}</p:timing>`;
+}
+
+async function injectPptxTransitionsAndAnimations(
+  rawBuffer: Buffer,
+  slides: SlideItem[],
+  theme: ThemePalette,
+  spec: PresentationSpec,
+): Promise<Buffer> {
+  const zip = await JSZip.loadAsync(rawBuffer);
+  const transitionStyle = spec.transitionStyle || theme.defaultTransition;
+  const animationStyle = spec.animationStyle || theme.defaultAnimation;
+
+  for (let i = 0; i < slides.length; i++) {
+    const slidePath = `ppt/slides/slide${i + 1}.xml`;
+    const file = zip.file(slidePath);
+    if (!file) continue;
+
+    let xml = await file.async('string');
+
+    // Fix spellcheck language for Russian decks on text run properties
+    xml = xml.replace(/(<a:(?:rPr|endParaRPr|defRPr)\b[^>]*?\blang=")en-US(")/g, '$1ru-RU$2');
+
+    const slideSpec = slides[i];
+    const isCoverOrClosing = slideSpec.layout === 'title' || slideSpec.layout === 'closing';
+    const transitionSpeed =
+      transitionStyle === 'energetic' ? 'fast' : transitionStyle === 'editorial' ? 'slow' : 'med';
+    const transitionXml = `<p:transition spd="${transitionSpeed}" advClick="1">${getTransitionInnerXml(
+      transitionStyle,
+      i,
+      isCoverOrClosing,
+    )}</p:transition>`;
+
+    const shapes = extractSlideShapes(xml);
+    const timingXml = buildTimingXml(shapes, animationStyle);
+
+    // Strip any pre-existing top-level transition/timing tags and insert strictly in ECMA-376 CT_Slide order:
+    // cSld -> clrMapOvr -> transition -> timing -> extLst
+    const sldEndIdx = xml.lastIndexOf('</p:sld>');
+    if (sldEndIdx !== -1) {
+      const clrClose = '</p:clrMapOvr>';
+      const clrCloseIdx = xml.lastIndexOf(clrClose);
+      const clrSelfMatch = /<p:clrMapOvr\b[^>]*\/>/.exec(xml.slice(Math.max(0, sldEndIdx - 200)));
+      const tailStart =
+        clrCloseIdx !== -1
+          ? clrCloseIdx + clrClose.length
+          : clrSelfMatch
+            ? Math.max(0, sldEndIdx - 200) + clrSelfMatch.index + clrSelfMatch[0].length
+            : sldEndIdx;
+
+      const head = xml.slice(0, tailStart);
+      let tail = xml.slice(tailStart, sldEndIdx);
+      tail = tail.replace(/<p:transition\b[^>]*?(?:\/>|>[\s\S]*?<\/p:transition>)/g, '');
+      tail = tail.replace(/<p:timing\b[^>]*>[\s\S]*?<\/p:timing>/g, '');
+
+      const injection = `${transitionXml}${timingXml}`;
+      const extIdx = tail.indexOf('<p:extLst');
+      tail = extIdx !== -1 ? `${tail.slice(0, extIdx)}${injection}${tail.slice(extIdx)}` : `${tail}${injection}`;
+      xml = `${head}${tail}${xml.slice(sldEndIdx)}`;
+    }
+
+    zip.file(slidePath, xml);
+  }
+
+  const out = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  return Buffer.isBuffer(out) ? out : Buffer.from(out);
+}
+
+// ---------- PDF PRESENTATION (16:9 SLIDE DECK, ZERO DARK SCRIM BOXES) ----------
 async function buildPdfPresentation(spec: PresentationSpec): Promise<BuildFileResult> {
-  const theme = getThemePalette(spec.theme);
+  const design = resolveEffectivePresentationDesign(spec);
+  const { theme, designStyle, coverStyle, bulletStyle } = design;
   const deckMotif = spec.visualMotif || inferMotifFromText(`${spec.title} ${spec.subtitle || ''}`);
-  const slides = spec.slides?.length ? spec.slides : [{ layout: 'title' as const, title: spec.title, subtitle: spec.subtitle }];
+  const slides = spec.slides?.length
+    ? spec.slides
+    : [{ layout: 'title' as const, title: spec.title, subtitle: spec.subtitle }];
   let hasCharts = false;
   let hasImages = false;
 
@@ -1081,104 +1443,208 @@ async function buildPdfPresentation(spec: PresentationSpec): Promise<BuildFileRe
 
   slides.forEach((slide, idx) => {
     if (idx > 0) doc.addPage({ size: [W, H], margin: 0 });
-    const isCover = slide.layout === 'title' || slide.layout === 'closing' || slide.accentStyle === 'dark';
+    const isCover = slide.layout === 'title' || slide.layout === 'closing';
     const motif = slide.visualMotif || deckMotif;
 
     if (isCover) {
-      const bgPng = renderHeroVisualPng(theme, motif, `${spec.title}_${idx}`, W, H);
       hasImages = true;
-      doc.image(bgPng, 0, 0, { width: W, height: H });
-      // Subtle left readability scrim
-      doc.save();
-      doc.opacity(0.45).rect(0, 0, W * 0.68, H).fill(`#${theme.primaryDark}`);
-      doc.restore();
+      const meta = [spec.author, spec.date].filter(Boolean).join('  •  ') || spec.footer || 'Codex AI';
+      const isLightCover = coverStyle === 'split_right' || (coverStyle === 'corner_accent' && !theme.isDarkSlides);
+      const titleColor = isLightCover ? `#${theme.primaryDark}` : '#FFFFFF';
+      const subColor = isLightCover ? `#${theme.textMuted}` : '#EAEFF5';
+      const metaColor = isLightCover ? `#${theme.textMuted}` : '#D4DCE6';
 
-      if (slide.badge) {
-        doc.roundedRect(60, 122, Math.min(260, slide.badge.length * 8 + 28), 28, 14).fill(`#${theme.accent}`);
-        doc
-          .font(fonts.bold)
-          .fontSize(11)
-          .fillColor(`#${theme.primaryDark}`)
-          .text(slide.badge.toUpperCase(), 74, 129, { lineBreak: false });
+      if (coverStyle === 'split_right') {
+        doc.rect(0, 0, W, H).fill(`#${theme.bgLight}`);
+        const sidePng = renderHeroVisualPng(theme, motif, `${spec.title}_${idx}_split`, 370, H, 'none');
+        doc.image(sidePng, W - 370, 0, { width: 370, height: H });
+        doc.rect(0, 0, 10, H).fill(`#${theme.primary}`);
+      } else if (coverStyle === 'corner_accent') {
+        const bgPng = renderCornerAccentCoverPng(theme, `${spec.title}_${idx}`, Boolean(theme.isDarkSlides), W, H);
+        doc.image(bgPng, 0, 0, { width: W, height: H });
+      } else {
+        const fadeMode =
+          coverStyle === 'editorial_bottom'
+            ? 'bottom'
+            : coverStyle === 'centered_minimal'
+              ? 'center'
+              : coverStyle === 'diagonal_sweep'
+                ? 'diagonal'
+                : 'left';
+        const bgPng = renderHeroVisualPng(theme, motif, `${spec.title}_${idx}`, W, H, fadeMode);
+        doc.image(bgPng, 0, 0, { width: W, height: H });
+        doc.rect(0, 0, 8, H).fill(`#${theme.accent}`);
       }
 
+      if (coverStyle === 'centered_minimal') {
+        if (slide.badge) {
+          const bw = Math.min(270, slide.badge.length * 8.4 + 36);
+          doc.roundedRect((W - bw) / 2, 134, bw, 28, 14).fill(`#${theme.accent}`);
+          doc
+            .font(fonts.bold)
+            .fontSize(10.5)
+            .fillColor(`#${theme.primaryDark}`)
+            .text(slide.badge.toUpperCase(), (W - bw) / 2, 142, { width: bw, align: 'center', lineBreak: false });
+        }
+        doc
+          .font(fonts.bold)
+          .fontSize(40)
+          .fillColor(titleColor)
+          .text(slide.title, 110, slide.badge ? 184 : 164, { width: W - 220, align: 'center', lineGap: 4 });
+        doc.rect((W - 88) / 2, doc.y + 12, 88, 4).fill(`#${theme.accent}`);
+        if (slide.subtitle) {
+          doc
+            .font(fonts.regular)
+            .fontSize(17.5)
+            .fillColor(subColor)
+            .text(slide.subtitle, 150, doc.y + 24, { width: W - 300, align: 'center', lineGap: 4 });
+        }
+        doc
+          .font(fonts.regular)
+          .fontSize(12)
+          .fillColor(metaColor)
+          .text(meta, 100, H - 56, { width: W - 200, align: 'center', lineBreak: false });
+        return;
+      }
+
+      const tx = 60;
+      const tw = coverStyle === 'split_right' ? 485 : coverStyle === 'editorial_bottom' ? 760 : 575;
+      const badgeY = coverStyle === 'editorial_bottom' ? 210 : 122;
+
+      if (slide.badge) {
+        const bw = Math.min(270, slide.badge.length * 8.2 + 30);
+        doc.roundedRect(tx, badgeY, bw, 28, 14).fill(`#${isLightCover ? theme.primary : theme.accent}`);
+        doc
+          .font(fonts.bold)
+          .fontSize(10.5)
+          .fillColor(isLightCover ? '#FFFFFF' : `#${theme.primaryDark}`)
+          .text(slide.badge.toUpperCase(), tx + 14, badgeY + 8, { lineBreak: false });
+      }
       doc
         .font(fonts.bold)
         .fontSize(slide.layout === 'title' ? 38 : 34)
-        .fillColor('#FFFFFF')
-        .text(slide.title, 60, slide.badge ? 168 : 155, { width: 570, lineGap: 4 });
-
+        .fillColor(titleColor)
+        .text(slide.title, tx, slide.badge ? badgeY + 46 : badgeY + 26, { width: tw, lineGap: 4 });
+      doc.rect(tx, doc.y + 10, 76, 4).fill(`#${theme.accent}`);
       if (slide.subtitle) {
         doc
           .font(fonts.regular)
           .fontSize(17)
-          .fillColor('#E2E8F0')
-          .text(slide.subtitle, 60, doc.y + 18, { width: 540, lineGap: 4 });
+          .fillColor(subColor)
+          .text(slide.subtitle, tx, doc.y + 22, { width: Math.min(tw, 560), lineGap: 4 });
       }
-
-      const footerMeta = [spec.author, spec.date].filter(Boolean).join('  •  ') || spec.footer || 'Codex AI';
       doc
         .font(fonts.regular)
         .fontSize(12)
-        .fillColor('#CBD5E1')
-        .text(footerMeta, 60, H - 56, { width: 520, lineBreak: false });
+        .fillColor(metaColor)
+        .text(meta, tx, H - 54, { width: 520, lineBreak: false });
       return;
     }
 
-    // Light content slide background
-    doc.rect(0, 0, W, H).fill(`#${theme.bgLight}`);
-    doc.rect(0, 0, W, 6).fill(`#${theme.secondary}`);
-    // Right subtle accent strip on bullets/quote slides
-    if (slide.layout === 'bullets' || slide.layout === 'quote') {
-      const sidePng = renderAccentPanelPng(theme, motif, `${slide.title}_${idx}`, 210, H - 6);
-      hasImages = true;
-      doc.image(sidePng, W - 210, 6, { width: 210, height: H - 6 });
+    const isDarkSlide = Boolean(theme.isDarkSlides || slide.accentStyle === 'dark');
+    const slideBg = theme.isDarkSlides ? theme.bgLight : isDarkSlide ? theme.bgDark : theme.bgLight;
+    const cardBg = isDarkSlide ? (theme.isDarkSlides ? theme.surface : '1E2028') : '#FFFFFF';
+    const cardBorder = isDarkSlide ? (theme.isDarkSlides ? theme.border : '323642') : theme.border;
+    const headingColor = isDarkSlide ? theme.textLight : theme.primaryDark;
+    const bodyColor = isDarkSlide ? 'E4E4E7' : theme.textDark;
+    const mutedColor = isDarkSlide ? 'A1A1AA' : theme.textMuted;
+    const rowAltBg = isDarkSlide ? (theme.isDarkSlides ? theme.surfaceAlt : '262934') : theme.surfaceAlt;
+    const tableLastBg = isDarkSlide ? (theme.isDarkSlides ? theme.accentSoft : '2F3340') : theme.accentSoft;
+    const badgeColor = isDarkSlide ? theme.accent : theme.secondary;
+
+    doc.rect(0, 0, W, H).fill(`#${slideBg}`);
+
+    const useExecBand = designStyle === 'executive' && !isDarkSlide;
+    if (useExecBand) {
+      doc.rect(0, 0, W, 86).fill(`#${theme.primary}`);
+      doc.rect(0, 86, W, 4).fill(`#${theme.accent}`);
+    } else if (designStyle === 'bold_geometric') {
+      doc.rect(0, 0, W, 12).fill(`#${theme.primary}`);
+      doc.rect(0, 12, 180, 4).fill(`#${theme.accent}`);
+    } else if (designStyle === 'ribbon_classic') {
+      doc.rect(0, 0, W, 6).fill(`#${theme.primary}`);
+      doc.rect(0, 9, W, 2).fill(`#${theme.accent}`);
+    } else {
+      doc.rect(0, 0, W, 6).fill(`#${isDarkSlide ? theme.accent : theme.secondary}`);
     }
 
-    const contentRightLimit = slide.layout === 'bullets' || slide.layout === 'quote' ? W - 245 : W - 52;
+    const showSidePanel =
+      (slide.layout === 'bullets' || slide.layout === 'quote') &&
+      designStyle !== 'minimalist' &&
+      designStyle !== 'executive';
+    if (showSidePanel) {
+      const sidePng = renderAccentPanelPng(theme, motif, `${slide.title}_${idx}`, 196, H - 6);
+      hasImages = true;
+      doc.image(sidePng, W - 196, 6, { width: 196, height: H - 6 });
+    }
+
+    const contentRightLimit = showSidePanel ? W - 230 : W - 52;
     const contentW = contentRightLimit - 52;
 
-    if (slide.badge) {
+    if (useExecBand) {
+      if (slide.badge) {
+        doc.font(fonts.bold).fontSize(9.5).fillColor(`#${theme.accent}`).text(slide.badge.toUpperCase(), 52, 18, { lineBreak: false });
+      }
       doc
         .font(fonts.bold)
-        .fontSize(10.5)
-        .fillColor(`#${theme.secondary}`)
-        .text(slide.badge.toUpperCase(), 52, 28, { lineBreak: false });
+        .fontSize(24)
+        .fillColor('#FFFFFF')
+        .text(slide.title, 52, slide.badge ? 34 : 26, { width: contentW, lineBreak: false });
+    } else {
+      if (designStyle === 'bold_geometric') {
+        doc.rect(52, 34, 6, 48).fill(`#${theme.accent}`);
+      }
+      const hx = designStyle === 'bold_geometric' ? 68 : 52;
+      if (slide.badge) {
+        doc.font(fonts.bold).fontSize(10).fillColor(`#${badgeColor}`).text(slide.badge.toUpperCase(), hx, 28, { lineBreak: false });
+      }
+      doc
+        .font(fonts.bold)
+        .fontSize(26)
+        .fillColor(`#${headingColor}`)
+        .text(slide.title, hx, slide.badge ? 46 : 32, { width: contentW - (hx - 52), lineBreak: true });
+      doc.rect(hx, doc.y + 6, designStyle === 'minimalist' ? 42 : 68, designStyle === 'minimalist' ? 2 : 4).fill(`#${theme.accent}`);
     }
-    doc
-      .font(fonts.bold)
-      .fontSize(26)
-      .fillColor(`#${theme.primaryDark}`)
-      .text(slide.title, 52, slide.badge ? 46 : 32, { width: contentW, lineBreak: true });
-    doc
-      .rect(52, doc.y + 6, 64, 4)
-      .fill(`#${theme.accent}`);
-    const bodyTop = Math.max(106, doc.y + 24);
+    const bodyTop = useExecBand ? 114 : Math.max(112, doc.y + 24);
 
     if (slide.layout === 'bullets') {
       let y = bodyTop;
-      for (const b of (slide.bullets || []).slice(0, 7)) {
-        doc.circle(64, y + 9, 5).fill(`#${theme.accent}`);
+      (slide.bullets || []).slice(0, 7).forEach((b, bIdx) => {
+        const markerColor = theme.chartColors[bIdx % theme.chartColors.length];
+        if (bulletStyle === 'number') {
+          doc.circle(64, y + 11, 11).fill(`#${isDarkSlide ? theme.secondary : theme.primary}`);
+          doc.font(fonts.bold).fontSize(10.5).fillColor('#FFFFFF').text(String(bIdx + 1), 54, y + 6, { width: 20, align: 'center', lineBreak: false });
+        } else if (bulletStyle === 'bar') {
+          doc.rect(54, y + 2, 4, 22).fill(`#${markerColor}`);
+        } else if (bulletStyle === 'square') {
+          doc.rect(58, y + 6, 9, 9).fill(`#${markerColor}`);
+        } else if (bulletStyle === 'pill') {
+          doc.roundedRect(54, y + 7, 16, 7, 3.5).fill(`#${markerColor}`);
+        } else {
+          doc.circle(62, y + 10, 4.5).fill(`#${theme.accent}`);
+        }
         doc
           .font(fonts.regular)
-          .fontSize(16)
-          .fillColor(`#${theme.textDark}`)
-          .text(stripInlineMarkdown(b), 82, y, { width: contentW - 30, lineGap: 3 });
+          .fontSize(15.5)
+          .fillColor(`#${bodyColor}`)
+          .text(stripInlineMarkdown(b), bulletStyle === 'number' ? 86 : 78, y, {
+            width: contentW - 36,
+            lineGap: 3,
+          });
         y = doc.y + 18;
-        if (y > H - 70) break;
-      }
+      });
     } else if (slide.layout === 'two_column' || slide.layout === 'comparison') {
       const gap = 28;
       const colW = (contentW - gap) / 2;
       const cardH = H - bodyTop - 64;
       const drawCol = (x: number, title: string, bullets: string[], accentHex: string) => {
-        doc.roundedRect(x, bodyTop, colW, cardH, 12).fill('#FFFFFF');
-        doc.roundedRect(x, bodyTop, colW, cardH, 12).lineWidth(1).strokeColor(`#${theme.border}`).stroke();
-        doc.rect(x, bodyTop, colW, 6).fill(accentHex);
+        doc.roundedRect(x, bodyTop, colW, cardH, 12).fill(cardBg.startsWith('#') ? cardBg : `#${cardBg}`);
+        doc.roundedRect(x, bodyTop, colW, cardH, 12).lineWidth(1).strokeColor(`#${cardBorder}`).stroke();
+        doc.rect(x + 12, bodyTop, colW - 24, 5).fill(accentHex);
         doc
           .font(fonts.bold)
           .fontSize(17)
-          .fillColor(`#${theme.primaryDark}`)
+          .fillColor(`#${headingColor}`)
           .text(title, x + 22, bodyTop + 20, { width: colW - 44 });
         let y = doc.y + 14;
         for (const item of bullets.slice(0, 6)) {
@@ -1186,160 +1652,100 @@ async function buildPdfPresentation(spec: PresentationSpec): Promise<BuildFileRe
           doc
             .font(fonts.regular)
             .fontSize(13.5)
-            .fillColor(`#${theme.textDark}`)
+            .fillColor(`#${bodyColor}`)
             .text(stripInlineMarkdown(item), x + 40, y, { width: colW - 58, lineGap: 2.5 });
           y = doc.y + 12;
           if (y > bodyTop + cardH - 28) break;
         }
       };
-      drawCol(52, slide.leftTitle || 'Ключевое', slide.leftBullets || [], `#${theme.primary}`);
+      drawCol(52, slide.leftTitle || 'Ключевое', slide.leftBullets || [], `#${isDarkSlide ? theme.secondary : theme.primary}`);
       drawCol(52 + colW + gap, slide.rightTitle || 'Детали', slide.rightBullets || [], `#${theme.accent}`);
     } else if (slide.layout === 'stats') {
       const stats = (slide.stats || []).slice(0, 4);
       const count = Math.max(1, stats.length);
       const gap = 22;
       const cardW = (contentW - gap * (count - 1)) / count;
-      const cardH = 220;
-      const cardY = bodyTop + 34;
+      const cardH = 224;
+      const cardY = bodyTop + 30;
       stats.forEach((st, sIdx) => {
         const x = 52 + sIdx * (cardW + gap);
-        doc.roundedRect(x, cardY, cardW, cardH, 14).fill('#FFFFFF');
-        doc.roundedRect(x, cardY, cardW, cardH, 14).lineWidth(1).strokeColor(`#${theme.border}`).stroke();
-        doc.rect(x, cardY, cardW, 7).fill(`#${theme.chartColors[sIdx % theme.chartColors.length]}`);
+        const accentColor = theme.chartColors[sIdx % theme.chartColors.length];
+        doc.roundedRect(x, cardY, cardW, cardH, 14).fill(cardBg.startsWith('#') ? cardBg : `#${cardBg}`);
+        doc.roundedRect(x, cardY, cardW, cardH, 14).lineWidth(1).strokeColor(`#${cardBorder}`).stroke();
+        doc.rect(x + 14, cardY, cardW - 28, 6).fill(`#${accentColor}`);
         doc
           .font(fonts.bold)
           .fontSize(count >= 4 ? 28 : 34)
-          .fillColor(`#${theme.primary}`)
+          .fillColor(`#${isDarkSlide ? accentColor : theme.primary}`)
           .text(st.value, x + 18, cardY + 38, { width: cardW - 36, align: 'center' });
         doc
           .font(fonts.bold)
           .fontSize(14)
-          .fillColor(`#${theme.textDark}`)
+          .fillColor(`#${bodyColor}`)
           .text(st.label, x + 18, cardY + 106, { width: cardW - 36, align: 'center' });
         if (st.detail) {
           doc
             .font(fonts.regular)
             .fontSize(11.5)
-            .fillColor(`#${theme.textMuted}`)
-            .text(st.detail, x + 16, cardY + 144, { width: cardW - 32, align: 'center', lineGap: 2 });
+            .fillColor(`#${mutedColor}`)
+            .text(st.detail, x + 16, cardY + 146, { width: cardW - 32, align: 'center', lineGap: 2 });
         }
       });
       if (slide.subtitle) {
-        doc
-          .font(fonts.regular)
-          .fontSize(14)
-          .fillColor(`#${theme.textMuted}`)
-          .text(slide.subtitle, 52, cardY + cardH + 30, { width: contentW, align: 'center' });
+        doc.font(fonts.regular).fontSize(14).fillColor(`#${mutedColor}`).text(slide.subtitle, 52, cardY + cardH + 28, { width: contentW, align: 'center' });
       }
     } else if (slide.layout === 'timeline') {
       const items = (slide.timeline || []).slice(0, 5);
       const count = Math.max(1, items.length);
       const stepW = contentW / count;
-      const lineY = bodyTop + 76;
-      doc
-        .moveTo(52 + stepW / 2, lineY)
-        .lineTo(52 + contentW - stepW / 2, lineY)
-        .lineWidth(3)
-        .strokeColor(`#${theme.accent}`)
-        .stroke();
+      const lineY = bodyTop + 74;
+      doc.moveTo(52 + stepW / 2, lineY).lineTo(52 + contentW - stepW / 2, lineY).lineWidth(3).strokeColor(`#${theme.accent}`).stroke();
       items.forEach((it, i) => {
         const cx = 52 + i * stepW + stepW / 2;
-        doc.circle(cx, lineY, 24).fill(`#${theme.primary}`);
-        doc
-          .font(fonts.bold)
-          .fontSize(14)
-          .fillColor('#FFFFFF')
-          .text(it.step || String(i + 1), cx - 20, lineY - 8, { width: 40, align: 'center' });
+        doc.circle(cx, lineY, 24).fill(`#${isDarkSlide ? theme.secondary : theme.primary}`);
+        doc.font(fonts.bold).fontSize(14).fillColor('#FFFFFF').text(it.step || String(i + 1), cx - 20, lineY - 8, { width: 40, align: 'center' });
         const boxX = 52 + i * stepW + 8;
         const boxW = stepW - 16;
-        doc.roundedRect(boxX, lineY + 42, boxW, 210, 10).fill('#FFFFFF');
-        doc.roundedRect(boxX, lineY + 42, boxW, 210, 10).lineWidth(1).strokeColor(`#${theme.border}`).stroke();
-        doc
-          .font(fonts.bold)
-          .fontSize(13.5)
-          .fillColor(`#${theme.primaryDark}`)
-          .text(it.title, boxX + 12, lineY + 58, { width: boxW - 24, align: 'center' });
-        doc
-          .font(fonts.regular)
-          .fontSize(11.5)
-          .fillColor(`#${theme.textMuted}`)
-          .text(it.description, boxX + 12, doc.y + 10, { width: boxW - 24, align: 'center', lineGap: 2 });
+        doc.roundedRect(boxX, lineY + 42, boxW, 210, 10).fill(cardBg.startsWith('#') ? cardBg : `#${cardBg}`);
+        doc.roundedRect(boxX, lineY + 42, boxW, 210, 10).lineWidth(1).strokeColor(`#${cardBorder}`).stroke();
+        doc.font(fonts.bold).fontSize(13.5).fillColor(`#${headingColor}`).text(it.title, boxX + 12, lineY + 58, { width: boxW - 24, align: 'center' });
+        doc.font(fonts.regular).fontSize(11.5).fillColor(`#${mutedColor}`).text(it.description, boxX + 12, doc.y + 10, { width: boxW - 24, align: 'center', lineGap: 2 });
       });
     } else if (slide.layout === 'table' && slide.table && slide.table.headers.length > 0) {
       const cols = slide.table.headers.length;
       const colW = contentW / cols;
       let y = bodyTop + 10;
       const rowH = Math.min(44, Math.max(30, Math.floor((H - bodyTop - 90) / (slide.table.rows.length + 1))));
-      doc.rect(52, y, contentW, rowH).fill(`#${theme.primary}`);
+      doc.rect(52, y, contentW, rowH).fill(`#${isDarkSlide ? theme.secondary : theme.primary}`);
       slide.table.headers.forEach((h, c) => {
-        doc
-          .font(fonts.bold)
-          .fontSize(12.5)
-          .fillColor('#FFFFFF')
-          .text(String(h), 52 + c * colW + 10, y + rowH / 2 - 7, { width: colW - 20, lineBreak: false });
+        doc.font(fonts.bold).fontSize(12.5).fillColor('#FFFFFF').text(String(h), 52 + c * colW + 10, y + rowH / 2 - 7, { width: colW - 20, lineBreak: false });
       });
       y += rowH;
       slide.table.rows.slice(0, 8).forEach((row, rIdx) => {
         const isLast = Boolean(slide.table!.highlightLastRow) && rIdx === slide.table!.rows.length - 1;
-        doc
-          .rect(52, y, contentW, rowH)
-          .fill(isLast ? `#${theme.accentSoft}` : rIdx % 2 === 1 ? `#${theme.surfaceAlt}` : '#FFFFFF');
-        doc.rect(52, y, contentW, rowH).lineWidth(0.5).strokeColor(`#${theme.border}`).stroke();
+        const fillHex = isLast ? `#${tableLastBg}` : rIdx % 2 === 1 ? `#${rowAltBg}` : cardBg.startsWith('#') ? cardBg : `#${cardBg}`;
+        doc.rect(52, y, contentW, rowH).fill(fillHex);
+        doc.rect(52, y, contentW, rowH).lineWidth(0.5).strokeColor(`#${cardBorder}`).stroke();
         slide.table!.headers.forEach((_, c) => {
-          doc
-            .font(isLast ? fonts.bold : fonts.regular)
-            .fontSize(11.5)
-            .fillColor(`#${theme.textDark}`)
-            .text(String(row[c] ?? ''), 52 + c * colW + 10, y + rowH / 2 - 6, {
-              width: colW - 20,
-              height: rowH - 8,
-            });
+          doc.font(isLast ? fonts.bold : fonts.regular).fontSize(11.5).fillColor(`#${bodyColor}`).text(String(row[c] ?? ''), 52 + c * colW + 10, y + rowH / 2 - 6, { width: colW - 20, height: rowH - 8 });
         });
         y += rowH;
       });
     } else if (slide.layout === 'chart' && slide.chart) {
-      const chartPng = renderChartPng(slide.chart, theme, 860, 356);
+      const chartPng = renderChartPng(slide.chart, theme, 860, 356, isDarkSlide);
       hasCharts = true;
       hasImages = true;
       doc.image(chartPng, 52, bodyTop + 4, { width: contentW, height: Math.min(360, H - bodyTop - 62) });
     } else if (slide.layout === 'quote') {
-      doc
-        .font(fonts.bold)
-        .fontSize(72)
-        .fillColor(`#${theme.accent}`)
-        .text('«', 52, bodyTop + 10, { lineBreak: false });
-      doc
-        .font(fonts.regular)
-        .fontSize(23)
-        .fillColor(`#${theme.primaryDark}`)
-        .text(slide.quoteText || slide.subtitle || slide.title, 76, bodyTop + 68, {
-          width: contentW - 36,
-          lineGap: 6,
-        });
+      doc.font(fonts.bold).fontSize(72).fillColor(`#${theme.accent}`).text('«', 52, bodyTop + 10, { lineBreak: false });
+      doc.font(fonts.regular).fontSize(23).fillColor(`#${headingColor}`).text(slide.quoteText || slide.subtitle || slide.title, 76, bodyTop + 68, { width: contentW - 36, lineGap: 6 });
       if (slide.quoteAuthor) {
-        doc
-          .font(fonts.bold)
-          .fontSize(15)
-          .fillColor(`#${theme.secondary}`)
-          .text(`— ${slide.quoteAuthor}`, 76, doc.y + 24, { width: contentW - 36 });
+        doc.font(fonts.bold).fontSize(15).fillColor(`#${badgeColor}`).text(`— ${slide.quoteAuthor}`, 76, doc.y + 24, { width: contentW - 36 });
       }
     }
 
-    // Slide footer
-    doc
-      .font(fonts.regular)
-      .fontSize(10)
-      .fillColor(`#${theme.textMuted}`)
-      .text(spec.footer || spec.title.slice(0, 60), 52, H - 30, { width: 600, lineBreak: false });
-    doc
-      .font(fonts.bold)
-      .fontSize(10)
-      .fillColor(`#${theme.primary}`)
-      .text(`${idx + 1} / ${slides.length}`, W - 120, H - 30, {
-        width: 72,
-        align: 'right',
-        lineBreak: false,
-      });
+    doc.font(fonts.regular).fontSize(10).fillColor(`#${mutedColor}`).text(spec.footer || spec.title.slice(0, 60), 52, H - 30, { width: 600, lineBreak: false });
+    doc.font(fonts.bold).fontSize(10).fillColor(`#${isDarkSlide ? theme.accent : theme.primary}`).text(`${idx + 1} / ${slides.length}`, W - 120, H - 30, { width: 72, align: 'right', lineBreak: false });
   });
 
   doc.end();
@@ -1347,11 +1753,14 @@ async function buildPdfPresentation(spec: PresentationSpec): Promise<BuildFileRe
   return { buffer, pageCount: slides.length, hasCharts, hasImages };
 }
 
-// ---------- PPTX BUILDER (WITH NATIVE CHARTS + IMAGES) ----------
+// ---------- PPTX BUILDER (44+ PALETTES, 1,200+ STYLES, ZERO ALPHA/DARK BOXES, TRANSITIONS & ANIMATIONS) ----------
 async function buildPptx(spec: PresentationSpec): Promise<BuildFileResult> {
-  const theme = getThemePalette(spec.theme);
+  const design = resolveEffectivePresentationDesign(spec);
+  const { theme, designStyle, coverStyle, bulletStyle, fonts: deckFonts } = design;
   const deckMotif = spec.visualMotif || inferMotifFromText(`${spec.title} ${spec.subtitle || ''}`);
-  const slides = spec.slides?.length ? spec.slides : [{ layout: 'title' as const, title: spec.title, subtitle: spec.subtitle }];
+  const slides = spec.slides?.length
+    ? spec.slides
+    : [{ layout: 'title' as const, title: spec.title, subtitle: spec.subtitle }];
   let hasCharts = false;
   let hasImages = false;
 
@@ -1361,12 +1770,12 @@ async function buildPptx(spec: PresentationSpec): Promise<BuildFileResult> {
   pptx.title = spec.title;
   pptx.subject = spec.subtitle || spec.title;
 
+  const noLine = { type: 'none' as const };
   const toDataUri = (png: Buffer) => `image/png;base64,${png.toString('base64')}`;
 
   slides.forEach((slideSpec: SlideItem, idx: number) => {
     const slide = pptx.addSlide();
-    const isCover =
-      slideSpec.layout === 'title' || slideSpec.layout === 'closing' || slideSpec.accentStyle === 'dark';
+    const isCover = slideSpec.layout === 'title' || slideSpec.layout === 'closing';
     const motif = slideSpec.visualMotif || deckMotif;
 
     if (slideSpec.notes) {
@@ -1374,376 +1783,263 @@ async function buildPptx(spec: PresentationSpec): Promise<BuildFileResult> {
     }
 
     if (isCover) {
-      const heroPng = renderHeroVisualPng(theme, motif, `${spec.title}_${idx}`, 960, 540);
       hasImages = true;
-      slide.addImage({
-        data: toDataUri(heroPng),
-        x: 0,
-        y: 0,
-        w: 10,
-        h: 5.625,
-      });
-      slide.addShape(pptx.ShapeType.rect, {
-        x: 0,
-        y: 0,
-        w: 6.6,
-        h: 5.625,
-        fill: { color: theme.primaryDark, transparency: 48 },
-        line: { width: 0 },
-      });
+      const meta = [spec.author, spec.date].filter(Boolean).join('  •  ') || spec.footer || 'Codex AI';
+      const isLightCover = coverStyle === 'split_right' || (coverStyle === 'corner_accent' && !theme.isDarkSlides);
+      const titleColor = isLightCover ? theme.primaryDark : 'FFFFFF';
+      const subColor = isLightCover ? theme.textMuted : 'EAEFF5';
+      const metaColor = isLightCover ? theme.textMuted : 'D4DCE6';
+
+      // ZERO translucent overlay rectangles! Every readability fade is smoothly baked into the PNG.
+      if (coverStyle === 'split_right') {
+        slide.background = { color: theme.bgLight };
+        const rightArt = renderHeroVisualPng(theme, motif, `${spec.title}_${idx}_split`, 420, 540, 'none');
+        slide.addImage({ data: toDataUri(rightArt), x: 6.15, y: 0, w: 3.85, h: 5.625, objectName: 'codex-bg' });
+        slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 0.11, h: 5.625, fill: { color: theme.primary }, line: noLine, objectName: 'codex-decor' });
+      } else if (coverStyle === 'corner_accent') {
+        const cornerPng = renderCornerAccentCoverPng(theme, `${spec.title}_${idx}`, Boolean(theme.isDarkSlides), 960, 540);
+        slide.addImage({ data: toDataUri(cornerPng), x: 0, y: 0, w: 10, h: 5.625, objectName: 'codex-bg' });
+      } else {
+        const fadeMode =
+          coverStyle === 'editorial_bottom'
+            ? 'bottom'
+            : coverStyle === 'centered_minimal'
+              ? 'center'
+              : coverStyle === 'diagonal_sweep'
+                ? 'diagonal'
+                : 'left';
+        const heroPng = renderHeroVisualPng(theme, motif, `${spec.title}_${idx}`, 960, 540, fadeMode);
+        slide.addImage({ data: toDataUri(heroPng), x: 0, y: 0, w: 10, h: 5.625, objectName: 'codex-bg' });
+        slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 0.08, h: 5.625, fill: { color: theme.accent }, line: noLine, objectName: 'codex-decor' });
+      }
+
+      if (coverStyle === 'centered_minimal') {
+        if (slideSpec.badge) {
+          const bw = Math.min(3.6, slideSpec.badge.length * 0.115 + 0.6);
+          slide.addShape(pptx.ShapeType.roundRect, { x: (10 - bw) / 2, y: 1.32, w: bw, h: 0.34, fill: { color: theme.accent }, line: noLine, rectRadius: 0.17, objectName: 'codex-badge' });
+          slide.addText(slideSpec.badge.toUpperCase(), { x: (10 - bw) / 2, y: 1.32, w: bw, h: 0.34, fontSize: 9.5, bold: true, charSpacing: 1.4, color: theme.primaryDark, fontFace: deckFonts.body, align: 'center', valign: 'middle', lang: 'ru-RU', objectName: 'codex-badge' });
+        }
+        slide.addText(slideSpec.title, { x: 1.0, y: slideSpec.badge ? 1.88 : 1.62, w: 8.0, h: 1.55, fontSize: 39, bold: true, color: titleColor, fontFace: deckFonts.display, align: 'center', valign: 'middle', lineSpacingMultiple: 1.08, lang: 'ru-RU', objectName: 'codex-title' });
+        slide.addShape(pptx.ShapeType.rect, { x: 4.48, y: 3.5, w: 1.04, h: 0.06, fill: { color: theme.accent }, line: noLine, objectName: 'codex-divider' });
+        if (slideSpec.subtitle) {
+          slide.addText(slideSpec.subtitle, { x: 1.5, y: 3.74, w: 7.0, h: 0.9, fontSize: 16.5, color: subColor, fontFace: deckFonts.body, align: 'center', lineSpacingMultiple: 1.2, lang: 'ru-RU', objectName: 'codex-subtitle' });
+        }
+        slide.addText(meta, { x: 1.5, y: 4.94, w: 7.0, h: 0.34, fontSize: 11, color: metaColor, fontFace: deckFonts.body, align: 'center', lang: 'ru-RU', objectName: 'codex-meta' });
+        return;
+      }
+
+      const tx = 0.64;
+      const tw = coverStyle === 'split_right' ? 5.1 : coverStyle === 'editorial_bottom' ? 8.2 : 6.0;
+      const badgeY = coverStyle === 'editorial_bottom' ? 2.15 : 1.2;
 
       if (slideSpec.badge) {
-        slide.addShape(pptx.ShapeType.roundRect, {
-          x: 0.62,
-          y: 1.25,
-          w: Math.min(3.2, slideSpec.badge.length * 0.1 + 0.55),
-          h: 0.34,
-          fill: { color: theme.accent },
-          line: { width: 0 },
-          rectRadius: 0.17,
-        });
-        slide.addText(slideSpec.badge.toUpperCase(), {
-          x: 0.66,
-          y: 1.27,
-          w: 3.1,
-          h: 0.3,
-          fontSize: 10,
-          bold: true,
-          color: theme.primaryDark,
-          fontFace: 'Calibri',
-        });
+        const badgeW = Math.min(3.5, slideSpec.badge.length * 0.115 + 0.56);
+        slide.addShape(pptx.ShapeType.roundRect, { x: tx, y: badgeY, w: badgeW, h: 0.34, fill: { color: isLightCover ? theme.primary : theme.accent }, line: noLine, rectRadius: 0.17, objectName: 'codex-badge' });
+        slide.addText(slideSpec.badge.toUpperCase(), { x: tx, y: badgeY, w: badgeW, h: 0.34, fontSize: 9.5, bold: true, charSpacing: 1.2, color: isLightCover ? 'FFFFFF' : theme.primaryDark, fontFace: deckFonts.body, align: 'center', valign: 'middle', lang: 'ru-RU', objectName: 'codex-badge' });
       }
-
       slide.addText(slideSpec.title, {
-        x: 0.62,
-        y: slideSpec.badge ? 1.78 : 1.55,
-        w: 5.8,
+        x: tx,
+        y: slideSpec.badge ? badgeY + 0.52 : badgeY + 0.25,
+        w: tw,
         h: 1.65,
-        fontSize: slideSpec.layout === 'title' ? 36 : 32,
+        fontSize: slideSpec.layout === 'title' ? 37 : 33,
         bold: true,
-        color: 'FFFFFF',
-        fontFace: 'Calibri',
+        color: titleColor,
+        fontFace: deckFonts.display,
         valign: 'top',
+        lineSpacingMultiple: 1.08,
+        lang: 'ru-RU',
+        objectName: 'codex-title',
       });
-
+      slide.addShape(pptx.ShapeType.rect, {
+        x: tx,
+        y: slideSpec.badge ? badgeY + 2.22 : badgeY + 1.98,
+        w: 0.94,
+        h: 0.06,
+        fill: { color: theme.accent },
+        line: noLine,
+        objectName: 'codex-divider',
+      });
       if (slideSpec.subtitle) {
         slide.addText(slideSpec.subtitle, {
-          x: 0.62,
-          y: 3.45,
-          w: 5.5,
+          x: tx,
+          y: slideSpec.badge ? badgeY + 2.42 : badgeY + 2.18,
+          w: Math.min(tw, 5.8),
           h: 1.0,
           fontSize: 16,
-          color: 'E2E8F0',
-          fontFace: 'Calibri',
+          color: subColor,
+          fontFace: deckFonts.body,
+          lineSpacingMultiple: 1.2,
+          lang: 'ru-RU',
+          objectName: 'codex-subtitle',
         });
       }
-
-      const meta = [spec.author, spec.date].filter(Boolean).join('  •  ') || spec.footer || 'Codex AI';
-      slide.addText(meta, {
-        x: 0.62,
-        y: 4.95,
-        w: 5.2,
-        h: 0.35,
-        fontSize: 11,
-        color: 'CBD5E1',
-        fontFace: 'Calibri',
-      });
+      slide.addText(meta, { x: tx, y: 4.96, w: 5.4, h: 0.34, fontSize: 11, color: metaColor, fontFace: deckFonts.body, lang: 'ru-RU', objectName: 'codex-meta' });
       return;
     }
 
-    // Content slide
-    slide.background = { color: theme.bgLight };
-    slide.addShape(pptx.ShapeType.rect, {
-      x: 0,
-      y: 0,
-      w: 10,
-      h: 0.08,
-      fill: { color: theme.secondary },
-      line: { width: 0 },
-    });
+    // Content slide (NO translucent shapes or alpha shadows anywhere — crisp on iOS QuickLook & PowerPoint!)
+    const isDarkSlide = Boolean(theme.isDarkSlides || slideSpec.accentStyle === 'dark');
+    const bgColor = theme.isDarkSlides ? theme.bgLight : isDarkSlide ? theme.bgDark : theme.bgLight;
+    const cardBg = isDarkSlide ? (theme.isDarkSlides ? theme.surface : '1E2028') : 'FFFFFF';
+    const cardBorder = isDarkSlide ? (theme.isDarkSlides ? theme.border : '323642') : theme.border;
+    const headingColor = isDarkSlide ? theme.textLight : theme.primaryDark;
+    const bodyColor = isDarkSlide ? 'E4E4E7' : theme.textDark;
+    const mutedColor = isDarkSlide ? 'A1A1AA' : theme.textMuted;
+    const tableRowAlt = isDarkSlide ? (theme.isDarkSlides ? theme.surfaceAlt : '262934') : theme.surfaceAlt;
+    const tableLastRowBg = isDarkSlide ? (theme.isDarkSlides ? theme.accentSoft : '2F3340') : theme.accentSoft;
+    const badgeColor = isDarkSlide ? theme.accent : theme.secondary;
 
-    const hasSidePanel = slideSpec.layout === 'bullets' || slideSpec.layout === 'quote';
-    if (hasSidePanel) {
-      const sidePng = renderAccentPanelPng(theme, motif, `${slideSpec.title}_${idx}`, 280, 530);
+    slide.background = { color: bgColor };
+
+    const useExecBand = designStyle === 'executive' && !isDarkSlide;
+    if (useExecBand) {
+      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.9, fill: { color: theme.primary }, line: noLine, objectName: 'codex-topbar' });
+      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0.9, w: 10, h: 0.05, fill: { color: theme.accent }, line: noLine, objectName: 'codex-topbar' });
+    } else if (designStyle === 'bold_geometric') {
+      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.14, fill: { color: theme.primary }, line: noLine, objectName: 'codex-topbar' });
+      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0.14, w: 2.1, h: 0.05, fill: { color: theme.accent }, line: noLine, objectName: 'codex-topbar' });
+    } else if (designStyle === 'ribbon_classic') {
+      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.07, fill: { color: theme.primary }, line: noLine, objectName: 'codex-topbar' });
+      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0.11, w: 10, h: 0.025, fill: { color: theme.accent }, line: noLine, objectName: 'codex-topbar' });
+    } else {
+      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.08, fill: { color: isDarkSlide ? theme.accent : theme.secondary }, line: noLine, objectName: 'codex-topbar' });
+    }
+
+    const showSidePanel =
+      (slideSpec.layout === 'bullets' || slideSpec.layout === 'quote') &&
+      designStyle !== 'minimalist' &&
+      designStyle !== 'executive';
+    if (showSidePanel) {
+      const sidePng = renderAccentPanelPng(theme, motif, `${slideSpec.title}_${idx}`, 260, 530);
       hasImages = true;
-      slide.addImage({
-        data: toDataUri(sidePng),
-        x: 7.75,
-        y: 0.08,
-        w: 2.25,
-        h: 5.545,
-      });
+      slide.addImage({ data: toDataUri(sidePng), x: 7.9, y: 0.08, w: 2.1, h: 5.545, objectName: 'codex-side' });
     }
 
-    const contentW = hasSidePanel ? 6.8 : 8.92;
-    if (slideSpec.badge) {
-      slide.addText(slideSpec.badge.toUpperCase(), {
-        x: 0.54,
-        y: 0.25,
-        w: contentW,
-        h: 0.25,
-        fontSize: 9.5,
-        bold: true,
-        color: theme.secondary,
-        fontFace: 'Calibri',
-      });
+    const contentW = showSidePanel ? 6.95 : 8.92;
+    if (useExecBand) {
+      if (slideSpec.badge) {
+        slide.addText(slideSpec.badge.toUpperCase(), { x: 0.54, y: 0.15, w: contentW, h: 0.22, fontSize: 9, bold: true, charSpacing: 1.5, color: theme.accent, fontFace: deckFonts.body, lang: 'ru-RU', objectName: 'codex-badge' });
+      }
+      slide.addText(slideSpec.title, { x: 0.54, y: slideSpec.badge ? 0.34 : 0.2, w: contentW, h: 0.5, fontSize: 22.5, bold: true, color: 'FFFFFF', fontFace: deckFonts.display, valign: 'middle', lang: 'ru-RU', objectName: 'codex-title' });
+    } else {
+      const hx = designStyle === 'bold_geometric' ? 0.72 : 0.54;
+      if (designStyle === 'bold_geometric') {
+        slide.addShape(pptx.ShapeType.rect, { x: 0.54, y: 0.35, w: 0.08, h: 0.64, fill: { color: theme.accent }, line: noLine, objectName: 'codex-decor' });
+      }
+      if (slideSpec.badge) {
+        slide.addText(slideSpec.badge.toUpperCase(), { x: hx, y: 0.25, w: contentW - (hx - 0.54), h: 0.24, fontSize: 9.5, bold: true, charSpacing: 1.5, color: badgeColor, fontFace: deckFonts.body, lang: 'ru-RU', objectName: 'codex-badge' });
+      }
+      slide.addText(slideSpec.title, { x: hx, y: slideSpec.badge ? 0.48 : 0.3, w: contentW - (hx - 0.54), h: 0.62, fontSize: 24, bold: true, color: headingColor, fontFace: deckFonts.display, lang: 'ru-RU', objectName: 'codex-title' });
+      slide.addShape(pptx.ShapeType.rect, { x: hx, y: slideSpec.badge ? 1.15 : 0.99, w: designStyle === 'minimalist' ? 0.5 : 0.82, h: designStyle === 'minimalist' ? 0.035 : 0.055, fill: { color: theme.accent }, line: noLine, objectName: 'codex-divider' });
     }
-    slide.addText(slideSpec.title, {
-      x: 0.54,
-      y: slideSpec.badge ? 0.48 : 0.32,
-      w: contentW,
-      h: 0.68,
-      fontSize: 24,
-      bold: true,
-      color: theme.primaryDark,
-      fontFace: 'Calibri',
-    });
-    slide.addShape(pptx.ShapeType.rect, {
-      x: 0.54,
-      y: slideSpec.badge ? 1.15 : 1.0,
-      w: 0.72,
-      h: 0.05,
-      fill: { color: theme.accent },
-      line: { width: 0 },
-    });
+
+    const bodyStartY = useExecBand ? 1.24 : 1.44;
 
     if (slideSpec.layout === 'bullets') {
-      const bullets = (slideSpec.bullets || []).slice(0, 7).map((b) => ({
-        text: stripInlineMarkdown(b),
-        options: {
-          bullet: { type: 'bullet' as const, color: theme.accent },
-          spaceAfter: 10,
-          fontSize: 15,
-          color: theme.textDark,
-          fontFace: 'Calibri',
-        },
-      }));
-      if (bullets.length > 0) {
-        slide.addText(bullets, {
-          x: 0.54,
-          y: 1.4,
-          w: contentW,
-          h: 3.65,
-          valign: 'top',
-        });
-      }
-    } else if (slideSpec.layout === 'two_column' || slideSpec.layout === 'comparison') {
-      const gap = 0.32;
-      const colW = (contentW - gap) / 2;
-      const addCard = (x: number, title: string, items: string[], accent: string) => {
-        slide.addShape(pptx.ShapeType.roundRect, {
-          x,
-          y: 1.38,
-          w: colW,
-          h: 3.55,
-          fill: { color: 'FFFFFF' },
-          line: { color: theme.border, width: 1 },
-          rectRadius: 0.12,
-        });
-        slide.addShape(pptx.ShapeType.rect, {
-          x,
-          y: 1.38,
-          w: colW,
-          h: 0.08,
-          fill: { color: accent },
-          line: { width: 0 },
-        });
-        slide.addText(title, {
-          x: x + 0.24,
-          y: 1.6,
-          w: colW - 0.48,
-          h: 0.42,
-          fontSize: 16,
-          bold: true,
-          color: theme.primaryDark,
-          fontFace: 'Calibri',
-        });
-        const textItems = items.slice(0, 6).map((b) => ({
-          text: stripInlineMarkdown(b),
-          options: {
-            bullet: { type: 'bullet' as const, color: accent },
-            spaceAfter: 8,
-            fontSize: 13,
-            color: theme.textDark,
-            fontFace: 'Calibri',
-          },
-        }));
-        if (textItems.length > 0) {
-          slide.addText(textItems, {
-            x: x + 0.24,
-            y: 2.1,
-            w: colW - 0.48,
-            h: 2.65,
-            valign: 'top',
-          });
+      const items = (slideSpec.bullets || []).slice(0, 6);
+      const count = Math.max(1, items.length);
+      const slotH = Math.min(0.68, Math.max(0.5, 3.5 / count));
+      items.forEach((b, bIdx) => {
+        const y = bodyStartY + bIdx * slotH;
+        const markerColor = theme.chartColors[bIdx % theme.chartColors.length];
+        const objName = `codex-card-${bIdx}`;
+        if (bulletStyle === 'number') {
+          slide.addShape(pptx.ShapeType.ellipse, { x: 0.54, y: y + 0.04, w: 0.32, h: 0.32, fill: { color: isDarkSlide ? theme.secondary : theme.primary }, line: noLine, objectName: objName });
+          slide.addText(String(bIdx + 1), { x: 0.54, y: y + 0.04, w: 0.32, h: 0.32, fontSize: 11, bold: true, color: 'FFFFFF', align: 'center', valign: 'middle', fontFace: deckFonts.display, objectName: objName });
+        } else if (bulletStyle === 'bar') {
+          slide.addShape(pptx.ShapeType.rect, { x: 0.54, y: y + 0.04, w: 0.06, h: Math.max(0.32, slotH - 0.2), fill: { color: markerColor }, line: noLine, objectName: objName });
+        } else if (bulletStyle === 'square') {
+          slide.addShape(pptx.ShapeType.rect, { x: 0.58, y: y + 0.13, w: 0.12, h: 0.12, fill: { color: markerColor }, line: noLine, objectName: objName });
+        } else if (bulletStyle === 'pill') {
+          slide.addShape(pptx.ShapeType.roundRect, { x: 0.54, y: y + 0.15, w: 0.22, h: 0.09, fill: { color: markerColor }, line: noLine, rectRadius: 0.045, objectName: objName });
+        } else {
+          slide.addShape(pptx.ShapeType.ellipse, { x: 0.58, y: y + 0.13, w: 0.12, h: 0.12, fill: { color: theme.accent }, line: noLine, objectName: objName });
         }
+        const tx = bulletStyle === 'number' ? 0.98 : bulletStyle === 'pill' ? 0.88 : 0.82;
+        slide.addText(stripInlineMarkdown(b), {
+          x: tx,
+          y,
+          w: contentW - (tx - 0.54),
+          h: slotH - 0.04,
+          fontSize: 14.5,
+          color: bodyColor,
+          fontFace: deckFonts.body,
+          valign: 'top',
+          lineSpacingMultiple: 1.15,
+          lang: 'ru-RU',
+          objectName: objName,
+        });
+      });
+    } else if (slideSpec.layout === 'two_column' || slideSpec.layout === 'comparison') {
+      const gap = 0.34;
+      const colW = (contentW - gap) / 2;
+      const addCard = (cardIdx: number, x: number, title: string, items: string[], accent: string) => {
+        const objName = `codex-card-${cardIdx}`;
+        slide.addShape(pptx.ShapeType.roundRect, { x, y: bodyStartY, w: colW, h: 3.5, fill: { color: cardBg }, line: { color: cardBorder, width: 1 }, rectRadius: 0.12, objectName: objName });
+        slide.addShape(pptx.ShapeType.rect, { x: x + 0.1, y: bodyStartY, w: colW - 0.2, h: 0.075, fill: { color: accent }, line: noLine, objectName: objName });
+        slide.addText(title, { x: x + 0.26, y: bodyStartY + 0.22, w: colW - 0.52, h: 0.44, fontSize: 16.5, bold: true, color: headingColor, fontFace: deckFonts.display, lang: 'ru-RU', objectName: objName });
+        items.slice(0, 5).forEach((item, ii) => {
+          const iy = bodyStartY + 0.78 + ii * 0.5;
+          slide.addShape(pptx.ShapeType.ellipse, { x: x + 0.26, y: iy + 0.09, w: 0.09, h: 0.09, fill: { color: accent }, line: noLine, objectName: objName });
+          slide.addText(stripInlineMarkdown(item), { x: x + 0.44, y: iy, w: colW - 0.66, h: 0.46, fontSize: 12.5, color: bodyColor, fontFace: deckFonts.body, valign: 'top', lang: 'ru-RU', objectName: objName });
+        });
       };
-      addCard(0.54, slideSpec.leftTitle || 'Ключевое', slideSpec.leftBullets || [], theme.primary);
-      addCard(0.54 + colW + gap, slideSpec.rightTitle || 'Детали', slideSpec.rightBullets || [], theme.accent);
+      addCard(0, 0.54, slideSpec.leftTitle || 'Ключевое', slideSpec.leftBullets || [], isDarkSlide ? theme.secondary : theme.primary);
+      addCard(1, 0.54 + colW + gap, slideSpec.rightTitle || 'Детали', slideSpec.rightBullets || [], theme.accent);
     } else if (slideSpec.layout === 'stats') {
       const stats = (slideSpec.stats || []).slice(0, 4);
       const count = Math.max(1, stats.length);
       const gap = 0.25;
       const cardW = (contentW - gap * (count - 1)) / count;
       stats.forEach((st, sIdx) => {
+        const objName = `codex-stat-${sIdx}`;
         const x = 0.54 + sIdx * (cardW + gap);
         const color = theme.chartColors[sIdx % theme.chartColors.length];
-        slide.addShape(pptx.ShapeType.roundRect, {
-          x,
-          y: 1.72,
-          w: cardW,
-          h: 2.45,
-          fill: { color: 'FFFFFF' },
-          line: { color: theme.border, width: 1 },
-          rectRadius: 0.14,
-        });
-        slide.addShape(pptx.ShapeType.rect, {
-          x,
-          y: 1.72,
-          w: cardW,
-          h: 0.08,
-          fill: { color },
-          line: { width: 0 },
-        });
-        slide.addText(st.value, {
-          x: x + 0.15,
-          y: 2.1,
-          w: cardW - 0.3,
-          h: 0.72,
-          fontSize: count >= 4 ? 26 : 32,
-          bold: true,
-          color: theme.primary,
-          align: 'center',
-          fontFace: 'Calibri',
-        });
-        slide.addText(st.label, {
-          x: x + 0.15,
-          y: 2.86,
-          w: cardW - 0.3,
-          h: 0.45,
-          fontSize: 13.5,
-          bold: true,
-          color: theme.textDark,
-          align: 'center',
-          fontFace: 'Calibri',
-        });
+        slide.addShape(pptx.ShapeType.roundRect, { x, y: bodyStartY + 0.24, w: cardW, h: 2.52, fill: { color: cardBg }, line: { color: cardBorder, width: 1 }, rectRadius: 0.14, objectName: objName });
+        slide.addShape(pptx.ShapeType.rect, { x: x + 0.12, y: bodyStartY + 0.24, w: cardW - 0.24, h: 0.08, fill: { color }, line: noLine, objectName: objName });
+        slide.addText(st.value, { x: x + 0.14, y: bodyStartY + 0.62, w: cardW - 0.28, h: 0.76, fontSize: count >= 4 ? 26 : 32, bold: true, color: isDarkSlide ? color : theme.primary, align: 'center', fontFace: deckFonts.display, lang: 'ru-RU', objectName: objName });
+        slide.addText(st.label, { x: x + 0.14, y: bodyStartY + 1.42, w: cardW - 0.28, h: 0.46, fontSize: 13.5, bold: true, color: bodyColor, align: 'center', fontFace: deckFonts.body, lang: 'ru-RU', objectName: objName });
         if (st.detail) {
-          slide.addText(st.detail, {
-            x: x + 0.15,
-            y: 3.35,
-            w: cardW - 0.3,
-            h: 0.65,
-            fontSize: 11,
-            color: theme.textMuted,
-            align: 'center',
-            fontFace: 'Calibri',
-          });
+          slide.addText(st.detail, { x: x + 0.14, y: bodyStartY + 1.92, w: cardW - 0.28, h: 0.64, fontSize: 11, color: mutedColor, align: 'center', fontFace: deckFonts.body, lang: 'ru-RU', objectName: objName });
         }
       });
+      if (slideSpec.subtitle) {
+        slide.addText(slideSpec.subtitle, { x: 0.54, y: bodyStartY + 3.04, w: contentW, h: 0.4, fontSize: 12.5, color: mutedColor, align: 'center', fontFace: deckFonts.body, lang: 'ru-RU', objectName: 'codex-subtitle' });
+      }
     } else if (slideSpec.layout === 'timeline') {
       const items = (slideSpec.timeline || []).slice(0, 5);
       const count = Math.max(1, items.length);
       const stepW = contentW / count;
-      slide.addShape(pptx.ShapeType.line, {
-        x: 0.54 + stepW / 2,
-        y: 2.02,
-        w: contentW - stepW,
-        h: 0,
-        line: { color: theme.accent, width: 3 },
-      });
+      const lineY = bodyStartY + 0.58;
+      slide.addShape(pptx.ShapeType.line, { x: 0.54 + stepW / 2, y: lineY, w: Math.max(0.1, contentW - stepW), h: 0, line: { color: theme.accent, width: 3 }, objectName: 'codex-timeline-line' });
       items.forEach((it, i) => {
+        const objName = `codex-step-${i}`;
         const cx = 0.54 + i * stepW + stepW / 2;
-        slide.addShape(pptx.ShapeType.ellipse, {
-          x: cx - 0.28,
-          y: 1.74,
-          w: 0.56,
-          h: 0.56,
-          fill: { color: theme.primary },
-          line: { width: 0 },
-        });
-        slide.addText(it.step || String(i + 1), {
-          x: cx - 0.28,
-          y: 1.82,
-          w: 0.56,
-          h: 0.4,
-          fontSize: 13,
-          bold: true,
-          color: 'FFFFFF',
-          align: 'center',
-          fontFace: 'Calibri',
-        });
+        slide.addShape(pptx.ShapeType.ellipse, { x: cx - 0.29, y: lineY - 0.29, w: 0.58, h: 0.58, fill: { color: isDarkSlide ? theme.secondary : theme.primary }, line: noLine, objectName: objName });
+        slide.addText(it.step || String(i + 1), { x: cx - 0.29, y: lineY - 0.29, w: 0.58, h: 0.58, fontSize: 13.5, bold: true, color: 'FFFFFF', align: 'center', valign: 'middle', fontFace: deckFonts.display, lang: 'ru-RU', objectName: objName });
         const bx = 0.54 + i * stepW + 0.08;
         const bw = stepW - 0.16;
-        slide.addShape(pptx.ShapeType.roundRect, {
-          x: bx,
-          y: 2.5,
-          w: bw,
-          h: 2.25,
-          fill: { color: 'FFFFFF' },
-          line: { color: theme.border, width: 1 },
-          rectRadius: 0.1,
-        });
-        slide.addText(it.title, {
-          x: bx + 0.12,
-          y: 2.66,
-          w: bw - 0.24,
-          h: 0.55,
-          fontSize: 12.5,
-          bold: true,
-          color: theme.primaryDark,
-          align: 'center',
-          fontFace: 'Calibri',
-        });
-        slide.addText(it.description, {
-          x: bx + 0.12,
-          y: 3.24,
-          w: bw - 0.24,
-          h: 1.35,
-          fontSize: 10.5,
-          color: theme.textMuted,
-          align: 'center',
-          fontFace: 'Calibri',
-        });
+        slide.addShape(pptx.ShapeType.roundRect, { x: bx, y: lineY + 0.48, w: bw, h: 2.28, fill: { color: cardBg }, line: { color: cardBorder, width: 1 }, rectRadius: 0.11, objectName: objName });
+        slide.addShape(pptx.ShapeType.rect, { x: bx + 0.12, y: lineY + 0.48, w: bw - 0.24, h: 0.06, fill: { color: theme.chartColors[i % theme.chartColors.length] }, line: noLine, objectName: objName });
+        slide.addText(it.title, { x: bx + 0.12, y: lineY + 0.64, w: bw - 0.24, h: 0.55, fontSize: 12.5, bold: true, color: headingColor, align: 'center', fontFace: deckFonts.display, lang: 'ru-RU', objectName: objName });
+        slide.addText(it.description, { x: bx + 0.12, y: lineY + 1.22, w: bw - 0.24, h: 1.38, fontSize: 10.5, color: mutedColor, align: 'center', fontFace: deckFonts.body, lineSpacingMultiple: 1.15, lang: 'ru-RU', objectName: objName });
       });
     } else if (slideSpec.layout === 'table' && slideSpec.table && slideSpec.table.headers.length > 0) {
       const tableRows: PptxGenJS.TableRow[] = [
         slideSpec.table.headers.map((h) => ({
           text: String(h),
-          options: {
-            bold: true,
-            color: 'FFFFFF',
-            fill: { color: theme.primary },
-            fontSize: 12,
-            fontFace: 'Calibri',
-            align: 'left' as const,
-            valign: 'middle' as const,
-          },
+          options: { bold: true, color: 'FFFFFF', fill: { color: isDarkSlide ? theme.secondary : theme.primary }, fontSize: 12, fontFace: deckFonts.display, align: 'left' as const, valign: 'middle' as const, lang: 'ru-RU' },
         })),
         ...slideSpec.table.rows.slice(0, 9).map((row, rIdx) => {
-          const isLast =
-            Boolean(slideSpec.table!.highlightLastRow) && rIdx === slideSpec.table!.rows.length - 1;
+          const isLast = Boolean(slideSpec.table!.highlightLastRow) && rIdx === slideSpec.table!.rows.length - 1;
           return slideSpec.table!.headers.map((_, cIdx) => ({
             text: String(row[cIdx] ?? ''),
-            options: {
-              bold: isLast,
-              color: theme.textDark,
-              fill: {
-                color: isLast ? theme.accentSoft : rIdx % 2 === 1 ? theme.surfaceAlt : 'FFFFFF',
-              },
-              fontSize: 11,
-              fontFace: 'Calibri',
-              valign: 'middle' as const,
-            },
+            options: { bold: isLast, color: bodyColor, fill: { color: isLast ? tableLastRowBg : rIdx % 2 === 1 ? tableRowAlt : cardBg }, fontSize: 11, fontFace: deckFonts.body, valign: 'middle' as const, lang: 'ru-RU' },
           }));
         }),
       ];
-      slide.addTable(tableRows, {
-        x: 0.54,
-        y: 1.4,
-        w: contentW,
-        border: { type: 'solid', color: theme.border, pt: 0.75 },
-        rowH: 0.42,
-      });
+      slide.addTable(tableRows, { x: 0.54, y: bodyStartY, w: contentW, border: { type: 'solid', color: cardBorder, pt: 0.75 }, rowH: 0.42, objectName: 'codex-table' });
     } else if (slideSpec.layout === 'chart' && slideSpec.chart && slideSpec.chart.labels.length > 0 && slideSpec.chart.series.length > 0) {
       hasCharts = true;
       const chartData = slideSpec.chart.series.map((s) => ({
@@ -1756,88 +2052,55 @@ async function buildPptx(spec: PresentationSpec): Promise<BuildFileResult> {
           ? pptx.ChartType.doughnut
           : slideSpec.chart.type === 'line'
             ? pptx.ChartType.line
-            : slideSpec.chart.type === 'bar'
-              ? pptx.ChartType.bar
-              : pptx.ChartType.bar;
+            : pptx.ChartType.bar;
       slide.addChart(pptxType, chartData, {
         x: 0.54,
-        y: 1.38,
+        y: bodyStartY - 0.04,
         w: contentW,
-        h: 3.62,
+        h: 3.64,
         barDir: slideSpec.chart.type === 'bar' ? 'bar' : 'col',
         chartColors: theme.chartColors,
         showTitle: Boolean(slideSpec.chart.title),
         title: slideSpec.chart.title,
-        titleColor: theme.primaryDark,
-        titleFontSize: 13,
+        titleColor: headingColor,
+        titleFontFace: deckFonts.display,
+        titleFontSize: 13.5,
         showLegend: slideSpec.chart.series.length > 1 || slideSpec.chart.type === 'pie',
         legendPos: slideSpec.chart.type === 'pie' ? 'r' : 'b',
+        legendColor: mutedColor,
+        legendFontFace: deckFonts.body,
+        catAxisLabelColor: bodyColor,
+        catAxisLabelFontFace: deckFonts.body,
+        valAxisLabelColor: mutedColor,
+        valAxisLabelFontFace: deckFonts.body,
+        valGridLine: { color: cardBorder, style: 'dash', size: 0.75 },
         showValue: slideSpec.chart.labels.length <= 10,
-        dataLabelColor: theme.textDark,
+        dataLabelColor: isDarkSlide ? 'FFFFFF' : theme.textDark,
+        dataLabelFontFace: deckFonts.body,
         dataLabelFontSize: 9,
+        objectName: 'codex-chart',
       });
     } else if (slideSpec.layout === 'quote') {
-      slide.addText('«', {
-        x: 0.54,
-        y: 1.5,
-        w: 0.8,
-        h: 0.8,
-        fontSize: 60,
-        bold: true,
-        color: theme.accent,
-        fontFace: 'Calibri',
-      });
-      slide.addText(slideSpec.quoteText || slideSpec.subtitle || slideSpec.title, {
-        x: 0.8,
-        y: 2.05,
-        w: contentW - 0.5,
-        h: 2.1,
-        fontSize: 21,
-        italic: true,
-        color: theme.primaryDark,
-        fontFace: 'Calibri',
-      });
+      slide.addText('«', { x: 0.5, y: bodyStartY + 0.02, w: 0.8, h: 0.82, fontSize: 64, bold: true, color: theme.accent, fontFace: deckFonts.display, objectName: 'codex-quote-mark' });
+      slide.addText(slideSpec.quoteText || slideSpec.subtitle || slideSpec.title, { x: 0.82, y: bodyStartY + 0.62, w: contentW - 0.52, h: 2.15, fontSize: 21.5, italic: true, color: headingColor, fontFace: deckFonts.display, lineSpacingMultiple: 1.24, lang: 'ru-RU', objectName: 'codex-quote' });
       if (slideSpec.quoteAuthor) {
-        slide.addText(`— ${slideSpec.quoteAuthor}`, {
-          x: 0.8,
-          y: 4.18,
-          w: contentW - 0.5,
-          h: 0.4,
-          fontSize: 14,
-          bold: true,
-          color: theme.secondary,
-          fontFace: 'Calibri',
-        });
+        slide.addText(`— ${slideSpec.quoteAuthor}`, { x: 0.82, y: bodyStartY + 2.78, w: contentW - 0.52, h: 0.4, fontSize: 14, bold: true, color: badgeColor, fontFace: deckFonts.body, lang: 'ru-RU', objectName: 'codex-quote-author' });
       }
     }
 
-    // Footer
-    slide.addText(spec.footer || spec.title.slice(0, 65), {
-      x: 0.54,
-      y: 5.2,
-      w: 6.5,
-      h: 0.28,
-      fontSize: 9.5,
-      color: theme.textMuted,
-      fontFace: 'Calibri',
-    });
-    if (!hasSidePanel) {
-      slide.addText(`${idx + 1} / ${slides.length}`, {
-        x: 8.6,
-        y: 5.2,
-        w: 0.86,
-        h: 0.28,
-        fontSize: 9.5,
-        bold: true,
-        color: theme.primary,
-        align: 'right',
-        fontFace: 'Calibri',
-      });
+    slide.addText(spec.footer || spec.title.slice(0, 65), { x: 0.54, y: 5.2, w: 6.5, h: 0.28, fontSize: 9.5, color: mutedColor, fontFace: deckFonts.body, lang: 'ru-RU', objectName: 'codex-footer' });
+    if (!showSidePanel) {
+      slide.addText(`${idx + 1} / ${slides.length}`, { x: 8.6, y: 5.2, w: 0.86, h: 0.28, fontSize: 9.5, bold: true, color: isDarkSlide ? theme.accent : theme.primary, align: 'right', fontFace: deckFonts.body, objectName: 'codex-pagenum' });
     }
   });
 
   const out = await pptx.write({ outputType: 'nodebuffer' });
-  const buffer = Buffer.isBuffer(out) ? out : Buffer.from(out as Uint8Array);
+  const rawBuffer = Buffer.isBuffer(out) ? out : Buffer.from(out as Uint8Array);
+  const buffer = await injectPptxTransitionsAndAnimations(rawBuffer, slides, theme, {
+    ...spec,
+    transitionStyle: design.transitionStyle,
+    animationStyle: design.animationStyle,
+  });
   return { buffer, pageCount: slides.length, hasCharts, hasImages };
 }
 
@@ -2904,7 +3167,8 @@ function buildXml(spec: FileBlueprint): BuildFileResult {
                 `    <row>\n` +
                 s.columns
                   .map((c, idx) => {
-                    const tag = c.header.replace(/[^\p{L}\p{N}_]/gu, '_').replace(/^(\d)/, 'f_$1') || `col_${idx + 1}`;
+                    const rawTag = c.header.replace(/[^\p{L}\p{N}_]/gu, '_').replace(/^_+/, '') || `col_${idx + 1}`;
+                    const tag = !/^[\p{L}_]/u.test(rawTag) || /^xml/i.test(rawTag) ? `col_${rawTag}` : rawTag;
                     return `      <${tag}>${escapeXml(getPlainCellValue(r[idx] ?? ''))}</${tag}>`;
                   })
                   .join('\n') +
