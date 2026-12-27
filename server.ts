@@ -1249,6 +1249,11 @@ async function waitForGeminiFileActive(
 }
 
 async function startServer(): Promise<void> {
+  codexAgentHub.setAiProvider(() => {
+    const apiKey = getConfiguredApiKey();
+    return apiKey ? getGeminiClient(apiKey) : null;
+  });
+
   const app = express();
   app.disable('x-powered-by');
 
@@ -1352,7 +1357,7 @@ async function startServer(): Promise<void> {
   const presenceLimiter = createRateLimiter(60_000, 60, 'присутствие');
   const filesLimiter = createRateLimiter(60_000, 120, 'файлы');
   const adminLimiter = createRateLimiter(60_000, 60, 'панель управления');
-  const agentBridgeLimiter = createRateLimiter(60_000, 150, 'агент-устройство');
+  const agentBridgeLimiter = createRateLimiter(60_000, 360, 'агент-устройство');
   const agentPairLimiter = createRateLimiter(60_000, 12, 'подключение устройства');
 
   const enforceSameOriginApi = (req: Request, res: Response, next: NextFunction): void => {
@@ -1470,6 +1475,7 @@ async function startServer(): Promise<void> {
   const sessionReadLimiter = createRateLimiter(60_000, 90, 'авторизация');
   app.use('/api', enforceSameOriginApi);
   app.use('/api/agent-bridge/frame', express.json({ limit: '2.5mb' }));
+  app.use('/api/agent-bridge/result', express.json({ limit: '2.5mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   const serverControlState = {
@@ -3503,6 +3509,7 @@ async function startServer(): Promise<void> {
       command?: unknown;
       deviceId?: unknown;
       autoStart?: unknown;
+      autonomousMode?: unknown;
     };
     const command = typeof body.command === 'string' ? body.command.trim() : '';
     if (!command || command.length > 2000) {
@@ -3521,6 +3528,7 @@ async function startServer(): Promise<void> {
       command,
       deviceId,
       autoStart: body.autoStart === true,
+      autonomousMode: body.autonomousMode === true,
     });
     res.json({ ok: task.status !== 'failed', task });
   });
@@ -3814,7 +3822,7 @@ async function startServer(): Promise<void> {
     });
     const requestedWait =
       typeof body.waitMs === 'number' && Number.isFinite(body.waitMs)
-        ? Math.max(0, Math.min(15_000, Math.round(body.waitMs)))
+        ? Math.max(0, Math.min(20_000, Math.round(body.waitMs)))
         : 0;
     const abortCtrl = new AbortController();
     const onClose = () => abortCtrl.abort();
@@ -3857,12 +3865,22 @@ async function startServer(): Promise<void> {
       ok?: unknown;
       summary?: unknown;
       error?: unknown;
+      frame?: {
+        mimeType?: unknown;
+        dataBase64?: unknown;
+        width?: unknown;
+        height?: unknown;
+      } | null;
     };
     const taskId = typeof body.taskId === 'string' ? body.taskId.trim() : '';
     const stepId = typeof body.stepId === 'string' ? body.stepId.trim() : '';
     if (!taskId || !stepId || typeof body.ok !== 'boolean') {
       res.status(400).json({ error: 'Некорректный отчёт о выполнении шага.' });
       return;
+    }
+    // Store inline post-action frame BEFORE triggering Vision loop so Gemini always sees newest screen in 1 RTT
+    if (body.frame && typeof body.frame === 'object') {
+      codexAgentHub.storeLiveFrame(device, body.frame);
     }
     const result = codexAgentHub.recordCommandResult(device, {
       taskId,
@@ -3875,7 +3893,12 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: result.error || 'Не удалось записать результат.' });
       return;
     }
-    res.json(result);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: result.ok,
+      taskStatus: result.taskStatus,
+      command: result.nextCommand ?? null,
+    });
   });
 
   app.post(

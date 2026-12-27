@@ -187,6 +187,7 @@ export interface AgentDeviceCapabilities {
   browserAutomation: boolean;
   fileSystem: boolean;
   projectRepair: boolean;
+  shellAccess?: boolean;
   mobileShortcuts: boolean;
   mobileIntents: boolean;
   mediaUploadAfterPermission: boolean;
@@ -253,6 +254,10 @@ export interface AgentTaskRecord {
   steps: AgentTaskStep[];
   currentStepIndex: number;
   emergencyStop: boolean;
+  autonomousMode?: boolean;
+  visionLoop?: boolean;
+  maxSteps?: number;
+  lastObservation?: string;
   report?: string;
   error?: string;
   createdAt: number;

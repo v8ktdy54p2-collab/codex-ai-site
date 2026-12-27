@@ -11,11 +11,15 @@ export type AgentDevicePlatform = 'macos' | 'windows' | 'linux' | 'ios' | 'andro
 
 export type AgentActionType =
   | 'desktop_screenshot'
+  | 'desktop_move'
   | 'desktop_click'
+  | 'desktop_drag'
+  | 'desktop_scroll'
   | 'desktop_type'
   | 'desktop_hotkey'
   | 'desktop_open_app'
   | 'desktop_close_app'
+  | 'desktop_shell'
   | 'browser_open'
   | 'browser_navigate'
   | 'browser_click'
@@ -68,6 +72,7 @@ export interface AgentDeviceCapabilities {
   browserAutomation: boolean;
   fileSystem: boolean;
   projectRepair: boolean;
+  shellAccess?: boolean;
   mobileShortcuts: boolean;
   mobileIntents: boolean;
   mediaUploadAfterPermission: boolean;
@@ -143,6 +148,10 @@ export interface AgentTaskRecord {
   steps: AgentTaskStep[];
   currentStepIndex: number;
   emergencyStop: boolean;
+  autonomousMode?: boolean;
+  visionLoop?: boolean;
+  maxSteps?: number;
+  lastObservation?: string;
   report?: string;
   error?: string;
   createdAt: number;
@@ -199,6 +208,8 @@ const MAX_AUDIT = 250;
 const MAX_FRAME_BYTES = 1_500_000; // 1.5 MB decoded
 
 const HIGH_RISK_ACTIONS = new Set<AgentActionType>(['fs_delete']);
+const HARD_CONFIRM_TEXT_RE =
+  /(?:captcha|капч|two[- ]?factor|2fa|двухфактор|оплат|покуп|купи|платёж|перевод\s+денег|банковск|карт[уы]\s+оплат|pay(?:ment)?|purchase|buy\s+now|checkout|credit\s*card)/i;
 const HIGH_RISK_TEXT_RE =
   /(?:удал(?:ить|ение|яй)|очист(?:ить|и)|rm\s+-rf|delete|remove|format|оплат|покуп|купи|платёж|перевод|подписк|pay|purchase|buy|billing|checkout|отправ(?:ить|ь)\s+(?:сообщен|письм|email|sms|пост)|send\s+(?:message|email|sms)|опубликов|публикац|деплой|вылож|deploy|publish|release|push\s+--force|git\s+push|reset\s+--hard|password|парол|api[_\s-]?key|secret)/i;
 
@@ -309,6 +320,7 @@ function defaultCapabilitiesForPlatform(
     browserAutomation: Boolean(overrides?.browserAutomation ?? false),
     fileSystem: Boolean(overrides?.fileSystem ?? false),
     projectRepair: Boolean(overrides?.projectRepair ?? false),
+    shellAccess: Boolean(overrides?.shellAccess ?? false),
     mobileShortcuts: false,
     mobileIntents: false,
     mediaUploadAfterPermission: false,
@@ -336,11 +348,15 @@ function getRequiredMobilePermission(actionType: AgentActionType): { key: string
 
 const VALID_ACTIONS = new Set<AgentActionType>([
   'desktop_screenshot',
+  'desktop_move',
   'desktop_click',
+  'desktop_drag',
+  'desktop_scroll',
   'desktop_type',
   'desktop_hotkey',
   'desktop_open_app',
   'desktop_close_app',
+  'desktop_shell',
   'browser_open',
   'browser_navigate',
   'browser_click',
@@ -382,9 +398,15 @@ class CodexAgentHub {
   private streamListeners = new Set<(event: string, data: unknown) => void>();
   private deviceWaiters = new Map<string, Set<() => void>>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private aiProvider: (() => GoogleGenAI | null) | null = null;
+  private visionInFlight = new Set<string>();
 
   constructor() {
     this.loadState();
+  }
+
+  setAiProvider(provider: () => GoogleGenAI | null): void {
+    this.aiProvider = provider;
   }
 
   private wakeDeviceWaiters(deviceId: string | null): void {
@@ -501,7 +523,7 @@ class CodexAgentHub {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       this.persistNow();
-    }, 400);
+    }, 1200);
   }
 
   private persistNow(): void {
@@ -973,12 +995,21 @@ class CodexAgentHub {
     command: string;
     deviceId: string | null;
     autoStart?: boolean;
+    autonomousMode?: boolean;
   }): Promise<AgentTaskRecord> {
     const cleanCommand = redactSecrets(params.command).trim().slice(0, 2000);
     const device = params.deviceId
       ? this.devices.find((d) => d.id === params.deviceId && !d.revoked) || null
       : null;
     const pubDevice = device ? this.toPublicDevice(device) : null;
+    const autonomousMode = Boolean(params.autonomousMode);
+    const canRunVisionLoop = Boolean(
+      device &&
+      device.kind === 'computer' &&
+      device.capabilities.screenView &&
+      device.capabilities.mouseKeyboard &&
+      params.ai,
+    );
 
     this.addChat('developer', cleanCommand);
 
@@ -989,11 +1020,16 @@ class CodexAgentHub {
       deviceId: device?.id ?? null,
       deviceName: device ? device.name : 'Устройство не выбрано',
       command: cleanCommand,
-      summary: 'Анализ задачи и составление плана действий...',
-      status: 'planning',
+      summary: canRunVisionLoop
+        ? 'Запуск автономного визуального агента: смотрю экран и выбираю первое действие...'
+        : 'Анализ задачи и составление плана действий...',
+      status: canRunVisionLoop ? 'ready' : 'planning',
       steps: [],
       currentStepIndex: 0,
       emergencyStop: false,
+      autonomousMode,
+      visionLoop: canRunVisionLoop,
+      maxSteps: 20,
       createdAt: now,
       updatedAt: now,
     };
@@ -1003,6 +1039,45 @@ class CodexAgentHub {
     }
     this.schedulePersist();
     this.emit('task', task);
+
+    // If a real desktop companion with screenView + mouseKeyboard is connected, start real Vision Computer Use loop!
+    if (canRunVisionLoop && device) {
+      const cachedFrame = this.liveFrames.get(device.id);
+      const hasFreshFrame = Boolean(cachedFrame && Date.now() - cachedFrame.updatedAt < 3500);
+      task.maxSteps = 30;
+      task.steps = hasFreshFrame
+        ? []
+        : [
+            {
+              id: safeId('stp'),
+              order: 1,
+              title: 'Сделать снимок экрана',
+              description: 'Посмотреть текущее состояние рабочего стола перед первым действием.',
+              actionType: 'desktop_screenshot',
+              params: {},
+              riskLevel: 'low',
+              requiresConfirmation: false,
+              status: 'pending',
+            },
+          ];
+      task.status = 'ready';
+      task.updatedAt = Date.now();
+      this.addAudit({
+        level: 'info',
+        category: 'task',
+        taskId: task.id,
+        deviceId: device.id,
+        message: `Запущен быстрый автономный визуальный цикл (${autonomousMode ? 'без подтверждений' : 'с подтверждением'}${hasFreshFrame ? ', свежий кадр уже есть' : ''}): ${cleanCommand.slice(0, 120)}`,
+      });
+      if (params.autoStart && pubDevice?.online) {
+        this.startOrResumeTask(task.id);
+      } else {
+        this.addChat('agent', 'Визуальный агент готов. Нажмите «Запустить», чтобы он сам посмотрел экран и выполнил задачу.', task.id);
+        this.schedulePersist();
+        this.emit('task', task);
+      }
+      return task;
+    }
 
     let plannedSummary = '';
     let plannedSteps: Array<{
@@ -1024,7 +1099,7 @@ class CodexAgentHub {
           '2. Помечай riskLevel = "high_confirm" для удаления файлов/данных, оплаты, покупок, отправки сообщений/писем, публикации/деплоя, изменения продакшн-настроек.',
           '3. Не включай пароли, ключи или токены в параметры.',
           '4. Агент работает только на компьютерах (macOS, Windows, Linux). Не планируй мобильные действия iOS/Android.',
-          '5. Используй desktop_screenshot, browser_open, browser_navigate, browser_click, browser_type, browser_extract, desktop_open_app, desktop_close_app, desktop_click, desktop_type, desktop_hotkey, fs_mkdir, fs_write, fs_move, fs_list, fs_read, fs_delete, project_diagnose, project_fix, manual_handoff, report.',
+          '5. Используй desktop_screenshot, desktop_move, desktop_click, desktop_drag, desktop_scroll, desktop_type, desktop_hotkey, desktop_open_app, desktop_close_app, desktop_shell, browser_open, browser_navigate, browser_click, browser_type, browser_extract, fs_mkdir, fs_write, fs_move, fs_list, fs_read, fs_delete, project_diagnose, project_fix, wait, manual_handoff, report.',
           '6. Последним шагом всегда добавляй report (проверка результата и краткий отчёт).',
           '7. Отвечай строго по JSON-схеме на русском языке.',
         ].join('\n');
@@ -1175,18 +1250,24 @@ class CodexAgentHub {
     }
 
     task.summary = plannedSummary || `План из ${plannedSteps.length} шагов подготовлен.`;
-    task.steps = plannedSteps.map((s, idx) => ({
-      id: safeId('stp'),
-      order: idx + 1,
-      title: s.title,
-      description: s.description,
-      actionType: s.actionType,
-      params: s.params,
-      riskLevel: s.riskLevel,
-      requiresConfirmation: s.riskLevel === 'high_confirm',
-      confirmationReason: s.confirmationReason,
-      status: 'pending',
-    }));
+    task.steps = plannedSteps.map((s, idx) => {
+      const hardConfirm = HARD_CONFIRM_TEXT_RE.test(`${s.title} ${s.description}`);
+      const needsConfirm = autonomousMode
+        ? hardConfirm
+        : s.riskLevel === 'high_confirm';
+      return {
+        id: safeId('stp'),
+        order: idx + 1,
+        title: s.title,
+        description: s.description,
+        actionType: s.actionType,
+        params: s.params,
+        riskLevel: s.riskLevel,
+        requiresConfirmation: needsConfirm,
+        confirmationReason: needsConfirm ? s.confirmationReason : undefined,
+        status: 'pending',
+      };
+    });
     task.status = 'ready';
     task.updatedAt = Date.now();
 
@@ -1220,6 +1301,29 @@ class CodexAgentHub {
       s.status === 'pending' || s.status === 'awaiting_confirmation' || s.status === 'queued' || s.status === 'running',
     );
     if (nextIdx === -1) {
+      if (task.visionLoop && !task.emergencyStop) {
+        const dev = this.devices.find((d) => d.id === task.deviceId && !d.revoked);
+        if (dev) {
+          const pub = this.toPublicDevice(dev);
+          if (pub.online) {
+            task.status = 'running';
+            task.updatedAt = Date.now();
+            this.emit('task', task);
+            void this.runNextVisionStep(task, dev);
+            return;
+          }
+          task.status = 'paused';
+          task.updatedAt = Date.now();
+          this.addChat(
+            'system',
+            `Устройство «${dev.name}» отключилось от сети. Запустите помощник на ПК и нажмите «Запуск», чтобы продолжить.`,
+            task.id,
+          );
+          this.schedulePersist();
+          this.emit('task', task);
+          return;
+        }
+      }
       const anyFailed = task.steps.some((s) => s.status === 'failed');
       task.status = anyFailed ? 'failed' : 'completed';
       task.completedAt = Date.now();
@@ -1521,13 +1625,25 @@ class CodexAgentHub {
       summary?: string;
       error?: string;
     },
-  ): { ok: boolean; taskStatus?: AgentTaskStatus; error?: string } {
+  ): {
+    ok: boolean;
+    taskStatus?: AgentTaskStatus;
+    error?: string;
+    nextCommand?: {
+      taskId: string;
+      stepId: string;
+      actionType: AgentActionType;
+      title: string;
+      description: string;
+      params: Record<string, unknown>;
+    } | null;
+  } {
     const task = this.tasks.find((t) => t.id === payload.taskId && t.deviceId === device.id);
     if (!task) return { ok: false, error: 'Задача не найдена для этого устройства.' };
     const step = task.steps.find((s) => s.id === payload.stepId);
     if (!step) return { ok: false, error: 'Шаг не найден.' };
     if (task.emergencyStop || task.status === 'stopped') {
-      return { ok: true, taskStatus: task.status };
+      return { ok: true, taskStatus: task.status, nextCommand: null };
     }
 
     step.finishedAt = Date.now();
@@ -1553,20 +1669,328 @@ class CodexAgentHub {
         message: `Ошибка на шаге «${step.title}»`,
         details: step.error,
       });
+      // If a batched step failed, immediately cancel remaining queued micro-batch steps so Vision re-evaluates fresh screen
+      if (task.visionLoop) {
+        for (const s of task.steps) {
+          if (s.status === 'queued' || s.status === 'pending') {
+            s.status = 'skipped';
+            s.finishedAt = Date.now();
+            s.resultSummary = 'Пропущено из-за ошибки предыдущего шага в серии.';
+          }
+        }
+      }
       if (step.actionType === 'manual_handoff') {
         task.status = 'paused';
         task.updatedAt = Date.now();
         this.addChat('system', `Требуется ваше действие на устройстве: ${step.title}.`, task.id);
         this.schedulePersist();
         this.emit('task', task);
-        return { ok: true, taskStatus: task.status };
+        return { ok: true, taskStatus: task.status, nextCommand: null };
       }
     }
 
     this.advanceTaskState(task);
     this.schedulePersist();
     this.emit('task', task);
-    return { ok: true, taskStatus: task.status };
+    const nextPoll =
+      task.status === 'running' && !task.emergencyStop
+        ? this.pollNextCommandForDevice(device)
+        : { command: null };
+    return { ok: true, taskStatus: task.status, nextCommand: nextPoll.command };
+  }
+
+  private async runNextVisionStep(task: AgentTaskRecord, device: AgentDeviceRecord): Promise<void> {
+    if (this.visionInFlight.has(task.id)) return;
+    if (task.emergencyStop || task.status !== 'running' || device.revoked) return;
+    const ai = this.aiProvider?.() ?? null;
+    if (!ai) {
+      task.status = 'failed';
+      task.error = 'Ключ GEMINI_API_KEY не настроен на сервере.';
+      task.updatedAt = Date.now();
+      this.emit('task', task);
+      return;
+    }
+
+    const maxSteps = Math.max(4, Math.min(30, task.maxSteps || 20));
+    if (task.steps.length >= maxSteps) {
+      task.status = 'completed';
+      task.completedAt = Date.now();
+      task.updatedAt = task.completedAt;
+      task.report = `Выполнен максимум автономных шагов (${maxSteps}). Проверьте результат на экране.`;
+      if (device.activeTaskId === task.id) device.activeTaskId = null;
+      this.addChat('agent', task.report, task.id);
+      this.schedulePersist();
+      this.emit('task', task);
+      return;
+    }
+
+    const recentSteps = task.steps.slice(-3);
+    if (recentSteps.length === 3 && recentSteps.every((s) => s.status === 'failed')) {
+      task.status = 'failed';
+      task.error = '3 шага подряд завершились ошибкой — автономный цикл остановлен.';
+      task.updatedAt = Date.now();
+      if (device.activeTaskId === task.id) device.activeTaskId = null;
+      this.addChat('agent', task.error, task.id);
+      this.schedulePersist();
+      this.emit('task', task);
+      return;
+    }
+
+    this.visionInFlight.add(task.id);
+    try {
+      const frame = this.liveFrames.get(device.id) ?? null;
+      const historyLines = task.steps.slice(-8).map((s) => {
+        const res = s.status === 'completed'
+          ? `OK: ${(s.resultSummary || '').slice(0, 120)}`
+          : s.status === 'failed'
+            ? `ERR: ${(s.error || '').slice(0, 140)}`
+            : s.status;
+        return `${s.order}. [${s.actionType}] ${s.title} -> ${res}`;
+      }).join('\n');
+
+      const caps = device.capabilities;
+      const availableActions = [
+        'desktop_move', 'desktop_click', 'desktop_drag', 'desktop_scroll',
+        'desktop_type', 'desktop_hotkey', 'desktop_screenshot', 'wait',
+        ...(caps.appsControl ? ['desktop_open_app', 'desktop_close_app', 'browser_open'] : []),
+        ...(caps.fileSystem ? ['fs_mkdir', 'fs_write', 'fs_read', 'fs_list', 'fs_move', 'fs_delete'] : []),
+        ...(caps.shellAccess ? ['desktop_shell'] : []),
+        ...(caps.projectRepair ? ['project_diagnose', 'project_fix'] : []),
+        'manual_handoff', 'done',
+      ];
+
+      const systemInstruction = [
+        'Ты — быстрый автономный визуальный ИИ-агент управления ПК (CODEX AGENT Computer Use).',
+        `Платформа: ${device.platform}. Экран: ${frame?.width || 1920}x${frame?.height || 1080}.`,
+        `Действия: ${availableActions.join(', ')}.`,
+        'paramsJson:',
+        'desktop_click:{"normX":0..1000,"normY":0..1000,"button":"left"|"right","double":false} | desktop_move:{"normX","normY"} | desktop_drag:{"normFromX","normFromY","normToX","normToY"} | desktop_scroll:{"direction":"down"|"up","amount":5} | desktop_type:{"text":"...","pressEnter":true|false} | desktop_hotkey:{"keys":["cmd","l"]} | desktop_open_app:{"app":"..."} | browser_open:{"url":"https://..."} | desktop_shell:{"command":"..."} | fs_mkdir/fs_write/fs_read/fs_list | wait:{"ms":500}',
+        'Правила скорости и точности:',
+        '1. normX/normY всегда 0..1000 в центр цели.',
+        '2. ДЛЯ МАКСИМАЛЬНОЙ СКОРОСТИ объединяй очевидные подряд идущие шаги в extraSteps (до 2 дополнительных шагов за один ответ)! Пример: click на поле ввода -> extraSteps: [desktop_type {text, pressEnter:true}]. Или hotkey cmd+l -> extraSteps: [desktop_type {text:"https://...", pressEnter:true}]. Не добавляй extraSteps, если нужно сначала увидеть результат клика.',
+        '3. Предпочитай desktop_shell / fs_* / desktop_hotkey вместо долгих кликов по меню, когда это быстрее и надёжнее.',
+        '4. CAPTCHA, 2FA, пароли, оплата -> manual_handoff (без extraSteps).',
+        '5. Когда цель выполнена и подтверждена -> actionType="done" и краткий отчёт на русском в report.',
+      ].join('\n');
+
+      const promptText = [
+        `Цель: ${task.command}`,
+        `Папка: ${device.workspaceHint || '.'}`,
+        `Шаги (${task.steps.length}/${maxSteps}):`,
+        historyLines || '(старт)',
+        frame ? 'Оцени свежий скриншот и выбери следующий шаг (или короткую серию шагов).' : 'Кадра нет — сделай desktop_screenshot или выполни команду.',
+      ].join('\n');
+
+      const inputParts: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mime_type: 'image/jpeg' | 'image/png' }> = [
+        { type: 'text', text: promptText },
+      ];
+      if (frame) {
+        inputParts.push({
+          type: 'image',
+          data: frame.dataBase64,
+          mime_type: frame.mimeType,
+        });
+      }
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: inputParts,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              observation: { type: 'string' },
+              title: { type: 'string' },
+              description: { type: 'string' },
+              actionType: { type: 'string' },
+              paramsJson: { type: 'string' },
+              extraSteps: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    actionType: { type: 'string' },
+                    paramsJson: { type: 'string' },
+                  },
+                  required: ['title', 'actionType'],
+                },
+              },
+              report: { type: 'string' },
+            },
+            required: ['observation', 'title', 'actionType'],
+          },
+        },
+      });
+
+      if (task.emergencyStop || task.status !== 'running') return;
+
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+        observation?: unknown;
+        title?: unknown;
+        description?: unknown;
+        actionType?: unknown;
+        paramsJson?: unknown;
+        extraSteps?: unknown;
+        report?: unknown;
+      };
+
+      const obs = redactSecrets(String(parsed.observation || '')).slice(0, 300);
+      if (obs) {
+        task.lastObservation = obs;
+        task.summary = obs;
+      }
+
+      const rawAction = String(parsed.actionType || '').trim();
+      if (rawAction === 'done' || rawAction === 'report') {
+        const finalReport = redactSecrets(String(parsed.report || parsed.description || obs || 'Задача выполнена.')).slice(0, 1200);
+        task.status = 'completed';
+        task.completedAt = Date.now();
+        task.updatedAt = task.completedAt;
+        task.report = finalReport;
+        if (device.activeTaskId === task.id) device.activeTaskId = null;
+        this.addChat('agent', `Задача завершена.\n${finalReport}`, task.id);
+        this.addAudit({
+          level: 'info',
+          category: 'task',
+          taskId: task.id,
+          deviceId: device.id,
+          message: 'Автономная задача успешно завершена.',
+          details: finalReport,
+        });
+        this.schedulePersist();
+        this.emit('task', task);
+        return;
+      }
+
+      if (rawAction === 'manual_handoff') {
+        const handoffTitle = redactSecrets(String(parsed.title || 'Требуется ваше действие на экране')).slice(0, 120);
+        const handoffDesc = redactSecrets(String(parsed.description || obs || handoffTitle)).slice(0, 500);
+        task.status = 'paused';
+        task.updatedAt = Date.now();
+        task.steps.push({
+          id: safeId('stp'),
+          order: task.steps.length + 1,
+          title: handoffTitle,
+          description: handoffDesc,
+          actionType: 'manual_handoff',
+          params: {},
+          riskLevel: 'high_confirm',
+          requiresConfirmation: false,
+          status: 'completed',
+          startedAt: Date.now(),
+          finishedAt: Date.now(),
+          resultSummary: 'Передано разработчику (вход / CAPTCHA / 2FA / оплата).',
+        });
+        task.currentStepIndex = task.steps.length - 1;
+        this.addChat(
+          'system',
+          `Нужно ваше действие на экране: ${handoffDesc}\nКогда закончите, нажмите «Запуск» — агент продолжит с этого места.`,
+          task.id,
+        );
+        this.addAudit({
+          level: 'warning',
+          category: 'confirm',
+          taskId: task.id,
+          deviceId: device.id,
+          message: `Передача управления разработчику: ${handoffTitle}`,
+          details: handoffDesc,
+        });
+        this.schedulePersist();
+        this.emit('task', task);
+        return;
+      }
+
+      const actionType: AgentActionType = VALID_ACTIONS.has(rawAction as AgentActionType)
+        ? (rawAction as AgentActionType)
+        : 'desktop_screenshot';
+      let stepParams: Record<string, unknown> = {};
+      if (typeof parsed.paramsJson === 'string' && parsed.paramsJson.trim()) {
+        try {
+          stepParams = sanitizeParams(JSON.parse(parsed.paramsJson));
+        } catch {
+          stepParams = {};
+        }
+      }
+
+      const title = redactSecrets(String(parsed.title || actionType)).slice(0, 120);
+      const description = redactSecrets(String(parsed.description || obs || title)).slice(0, 400);
+      const hardConfirm = HARD_CONFIRM_TEXT_RE.test(`${title} ${description}`);
+      const highRisk = isHighRiskStep(actionType, title, description, stepParams);
+      const requiresConfirmation = task.autonomousMode ? hardConfirm : highRisk;
+
+      const extraCandidates = Array.isArray(parsed.extraSteps) ? parsed.extraSteps.slice(0, 2) : [];
+      const batchRaw: Array<{ title: string; description: string; actionType: AgentActionType; params: Record<string, unknown> }> = [
+        { title, description, actionType, params: stepParams },
+      ];
+      if (!requiresConfirmation && actionType !== 'desktop_screenshot' && actionType !== 'manual_handoff') {
+        for (const rawItem of extraCandidates) {
+          if (!rawItem || typeof rawItem !== 'object') continue;
+          const item = rawItem as { title?: unknown; actionType?: unknown; paramsJson?: unknown };
+          const ea = String(item.actionType || '').trim();
+          if (ea === 'done' || ea === 'report' || ea === 'manual_handoff' || ea === 'desktop_screenshot') break;
+          if (!VALID_ACTIONS.has(ea as AgentActionType)) break;
+          let ep: Record<string, unknown> = {};
+          if (typeof item.paramsJson === 'string' && item.paramsJson.trim()) {
+            try { ep = sanitizeParams(JSON.parse(item.paramsJson)); } catch { ep = {}; }
+          }
+          const et = redactSecrets(String(item.title || ea)).slice(0, 120);
+          const itemHard = HARD_CONFIRM_TEXT_RE.test(et);
+          const itemHigh = isHighRiskStep(ea as AgentActionType, et, et, ep);
+          if (itemHard || (!task.autonomousMode && itemHigh)) break;
+          batchRaw.push({ title: et, description: et, actionType: ea as AgentActionType, params: ep });
+        }
+      }
+
+      // Skip intermediate frame captures inside a micro-batch for max speed; final step captures fresh frame
+      const createdSteps: AgentTaskStep[] = batchRaw.map((entry, idx) => {
+        const isLast = idx === batchRaw.length - 1;
+        const stepNeedsConfirm = idx === 0 ? requiresConfirmation : false;
+        const stepHighRisk = isHighRiskStep(entry.actionType, entry.title, entry.description, entry.params);
+        return {
+          id: safeId('stp'),
+          order: task.steps.length + idx + 1,
+          title: entry.title,
+          description: entry.description,
+          actionType: entry.actionType,
+          params: isLast ? entry.params : { ...entry.params, _skipFrame: true },
+          riskLevel: stepNeedsConfirm ? 'high_confirm' : stepHighRisk ? 'medium' : 'low',
+          requiresConfirmation: stepNeedsConfirm,
+          confirmationReason: stepNeedsConfirm
+            ? 'Обнаружено критическое действие (вход, CAPTCHA, 2FA или оплата) — требуется ваше подтверждение.'
+            : undefined,
+          status: stepNeedsConfirm ? 'awaiting_confirmation' : 'queued',
+        };
+      });
+
+      task.steps.push(...createdSteps);
+      task.currentStepIndex = task.steps.length - createdSteps.length;
+      task.updatedAt = Date.now();
+      if (requiresConfirmation) {
+        task.status = 'awaiting_confirmation';
+        this.addChat('system', `Требуется ваше подтверждение: «${title}».`, task.id);
+      } else {
+        this.wakeDeviceWaiters(device.id);
+      }
+      this.schedulePersist();
+      this.emit('task', task);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка визуального планировщика.';
+      task.status = 'failed';
+      task.error = `Ошибка автономного цикла: ${redactSecrets(msg).slice(0, 240)}`;
+      task.updatedAt = Date.now();
+      if (device.activeTaskId === task.id) device.activeTaskId = null;
+      this.addChat('agent', task.error, task.id);
+      this.schedulePersist();
+      this.emit('task', task);
+    } finally {
+      this.visionInFlight.delete(task.id);
+    }
   }
 
   recordMobileEvent(

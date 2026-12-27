@@ -253,6 +253,7 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
   const [commandInput, setCommandInput] = useState('');
+  const [autonomousMode, setAutonomousMode] = useState(true);
   const [submittingTask, setSubmittingTask] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
@@ -536,7 +537,7 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
               permissionsGranted: buildPermList(devicePermsRef.current),
               osVersion: `${connectedLocalDevice.platform.toUpperCase()} (Браузер)`,
               agentVersion: '1.2.0-universal-web',
-              waitMs: 12000,
+              waitMs: 18000,
             }),
             signal: loopAbort.signal,
           });
@@ -588,12 +589,12 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
               }
             }
             // Brief pause while waiting for user's confirmation decision on screen
-            await new Promise((r) => setTimeout(r, 400));
+            await new Promise((r) => setTimeout(r, 200));
             continue;
           }
         } catch {
           if (!active) break;
-          await new Promise((r) => setTimeout(r, 1200));
+          await new Promise((r) => setTimeout(r, 900));
         }
       }
     };
@@ -1268,7 +1269,7 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
         }
         framePushTimerRef.current = window.setInterval(() => {
           void pushCurrentVideoFrame();
-        }, 3000);
+        }, 1800);
       }
       stream.getVideoTracks()[0]?.addEventListener('ended', () => {
         stopScreenShare();
@@ -1311,6 +1312,7 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
           command: text,
           deviceId: targetDeviceId,
           autoStart: Boolean(autoStartIfReady && targetDeviceId),
+          autonomousMode,
         }),
       });
       const data = (await res.json()) as { ok?: boolean; task?: AgentTaskRecord; error?: string };
@@ -1861,6 +1863,59 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
               </button>
             </div>
 
+            {selectedDevice?.online && selectedDevice.capabilities.mouseKeyboard ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-100">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  <span className="font-medium">
+                    Полное управление ПК активно (мышь · клавиатура · экран
+                    {selectedDevice.capabilities.shellAccess ? ' · команды' : ''})
+                  </span>
+                </div>
+                <span className="text-[10px] text-emerald-300/90">
+                  Автономный цикл со зрением готов
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-100">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-300" />
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-amber-200">
+                      Браузер не умеет двигать системную мышь
+                    </div>
+                    <p className="text-amber-100/85 leading-snug">
+                      Чтобы агент сам двигал курсор, кликал, печатал и работал без вашего присутствия, запустите помощник <span className="font-mono">codex-agent-desktop.mjs</span> с флагом <span className="font-mono">--all</span>.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busyAction === 'dl-pc'}
+                    onClick={() =>
+                      void handleDownloadFile(
+                        '/api/admin/agent/companion/desktop',
+                        'codex-agent-desktop.mjs',
+                        'dl-pc',
+                      )
+                    }
+                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400/40 bg-amber-500/20 px-2.5 text-[11px] font-medium text-amber-100 hover:bg-amber-500/30 whitespace-nowrap disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Скачать</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('devices')}
+                    className="inline-flex min-h-[32px] items-center rounded-lg border border-amber-400/30 px-2.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/15 whitespace-nowrap"
+                  >
+                    Подключить
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Просмотр экрана */}
             <div className="overflow-hidden rounded-2xl border border-[var(--cx-border)] bg-[#05080f]">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--cx-border)] bg-[var(--cx-bg)] px-3 py-2">
@@ -2024,34 +2079,51 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
                 )}
               </div>
 
-              <div className="flex items-end gap-2 border-t border-[var(--cx-border)] pt-2.5">
-                <textarea
-                  value={commandInput}
-                  onChange={(e) => setCommandInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleSubmitTask(undefined, true);
-                    }
-                  }}
-                  rows={2}
-                  maxLength={2000}
-                  placeholder="Поручите задачу (например: Проверь сервер или создай файл)..."
-                  className="min-h-[44px] flex-1 resize-none rounded-xl border border-[var(--cx-border-strong)] bg-[var(--cx-surface)] px-3 py-2 text-xs text-[var(--cx-text)] placeholder:text-[var(--cx-text-dim)] focus:outline-none focus:border-[var(--cx-accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={submittingTask || !commandInput.trim()}
-                  onClick={() => void handleSubmitTask(undefined, true)}
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-3.5 text-xs font-medium text-[var(--cx-on-accent)] hover:brightness-110 disabled:opacity-50"
-                >
-                  {submittingTask ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Send className="h-4 w-4" />
-                  )}
-                  <span className="hidden sm:inline">Выполнить</span>
-                </button>
+              <div className="space-y-2 border-t border-[var(--cx-border)] pt-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-[11px] text-[var(--cx-text-body)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autonomousMode}
+                      onChange={(e) => setAutonomousMode(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-[var(--cx-border-strong)] accent-sky-500"
+                    />
+                    <span>Автономный режим (без моего присутствия)</span>
+                  </label>
+                  <span className="text-[10px] text-[var(--cx-text-dim)]">
+                    Стоп на CAPTCHA, 2FA и оплате
+                  </span>
+                </div>
+
+                <div className="flex items-end gap-2">
+                  <textarea
+                    value={commandInput}
+                    onChange={(e) => setCommandInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleSubmitTask(undefined, true);
+                      }
+                    }}
+                    rows={2}
+                    maxLength={2000}
+                    placeholder="Поручите задачу (например: Открой браузер и найди...)..."
+                    className="min-h-[44px] flex-1 resize-none rounded-xl border border-[var(--cx-border-strong)] bg-[var(--cx-surface)] px-3 py-2 text-xs text-[var(--cx-text)] placeholder:text-[var(--cx-text-dim)] focus:outline-none focus:border-[var(--cx-accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={submittingTask || !commandInput.trim()}
+                    onClick={() => void handleSubmitTask(undefined, true)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-3.5 text-xs font-medium text-[var(--cx-on-accent)] hover:brightness-110 disabled:opacity-50"
+                  >
+                    {submittingTask ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Send className="h-4 w-4" />
+                    )}
+                    <span className="hidden sm:inline">Выполнить</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -2101,6 +2173,13 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
                       {selectedTask.summary}
                     </div>
                   </div>
+
+                  {selectedTask.lastObservation && (
+                    <div className="rounded-xl border border-[var(--cx-border)] bg-[var(--cx-surface)] px-3 py-2 text-[11px] text-[var(--cx-text-body)]">
+                      <span className="font-semibold text-[var(--cx-text-muted)]">Видит на экране: </span>
+                      {selectedTask.lastObservation}
+                    </div>
+                  )}
 
                   {activeStep && (
                     <div className="rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] px-3 py-2 text-[11px] text-[var(--cx-accent-text)]">
@@ -2347,10 +2426,10 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
           {/* Скачиваемый помощник для компьютера */}
           <div className="rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-bg)] p-4 space-y-3">
             <div className="text-sm font-semibold text-[var(--cx-text)]">
-              Помощник для полного управления компьютером
+              Помощник для полного управления компьютером (v2.1 турбо)
             </div>
             <p className="text-[11px] leading-relaxed text-[var(--cx-text-muted)]">
-              Скачайте <span className="font-mono">codex-agent-desktop.mjs</span> и запустите с флагом <span className="font-mono">--allow-input</span>, чтобы агент мог реально кликать мышью, вводить текст, нажимать горячие клавиши, открывать и закрывать программы, работать с файлами и делать снимки экрана.
+              Скачайте <span className="font-mono">codex-agent-desktop.mjs</span> и запустите один раз с флагом <span className="font-mono">--all</span>. В версии v2.1 включены быстрые сжатые кадры (1024px), серии действий за один запрос ИИ, передача экрана внутри ответа и моментальная работа с мышью, клавиатурой (включая кириллицу), программами и терминалом.
             </p>
             <button
               type="button"
@@ -2405,36 +2484,57 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
               <span>Создать одноразовый код</span>
             </button>
 
-            {pairResult && (
-              <div className="space-y-2.5 rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-[11px] text-[var(--cx-text-muted)]">
-                      Одноразовый код (действует 10 минут)
+            {pairResult && (() => {
+              const pairCommand = `node codex-agent-desktop.mjs --server "${originForCmd}" --pair ${pairResult.code} --name "${pairResult.label || 'My PC'}" --workspace "." --all`;
+              return (
+                <div className="space-y-2.5 rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] text-[var(--cx-text-muted)]">
+                        Одноразовый код (действует 10 минут)
+                      </div>
+                      <div className="font-mono text-lg font-bold tracking-wider text-[var(--cx-text)] tabular-nums">
+                        {pairResult.code}
+                      </div>
                     </div>
-                    <div className="font-mono text-lg font-bold tracking-wider text-[var(--cx-text)] tabular-nums">
-                      {pairResult.code}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void copyText(pairResult.code, 'code')}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--cx-border-strong)] bg-[var(--cx-bg)] px-3 text-xs text-[var(--cx-text)]"
+                      >
+                        {copiedKey === 'code' ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        <span>{copiedKey === 'code' ? 'Код скопирован' : 'Код'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void copyText(pairCommand, 'cmd')}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--cx-accent-border)] bg-[var(--cx-bg)] px-3 text-xs text-[var(--cx-accent-text)]"
+                      >
+                        {copiedKey === 'cmd' ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        <span>{copiedKey === 'cmd' ? 'Команда скопирована' : 'Копировать команду'}</span>
+                      </button>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void copyText(pairResult.code, 'code')}
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--cx-border-strong)] bg-[var(--cx-bg)] px-3 text-xs text-[var(--cx-text)]"
-                  >
-                    {copiedKey === 'code' ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    <span>{copiedKey === 'code' ? 'Скопировано' : 'Копировать'}</span>
-                  </button>
-                </div>
 
-                <pre className="overflow-x-auto rounded-lg bg-[#05080f] p-2.5 font-mono text-[11px] text-sky-200">
-{`node codex-agent-desktop.mjs --server "${originForCmd}" --pair ${pairResult.code} --name "${pairResult.label || 'My PC'}" --workspace "." --allow-screen --allow-files --allow-apps --allow-input --allow-project`}
-                </pre>
-              </div>
-            )}
+                  <pre className="overflow-x-auto rounded-lg bg-[#05080f] p-2.5 font-mono text-[11px] text-sky-200">
+                    {pairCommand}
+                  </pre>
+
+                  <p className="text-[11px] leading-relaxed text-[var(--cx-text-muted)]">
+                    На macOS при первом запуске выдайте приложению Terminal / VS Code разрешения <span className="font-medium text-[var(--cx-text)]">Универсальный доступ (Accessibility)</span> и <span className="font-medium text-[var(--cx-text)]">Запись экрана (Screen Recording)</span> в Системных настройках → Конфиденциальность и безопасность.
+                  </p>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Подключённые устройства */}
@@ -2581,17 +2681,19 @@ export function CodexAgentPanel({ getAuthToken, onBack }: CodexAgentPanelProps) 
           <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 space-y-1.5">
             <div className="font-semibold text-emerald-200">Реальные действия на компьютере (macOS / Windows / Linux)</div>
             <ul className="list-disc ml-4 space-y-1 text-emerald-100/90 text-[11px]">
-              <li>Через помощник <span className="font-mono">codex-agent-desktop.mjs --allow-input</span> агент реально кликает мышью, вводит текст, нажимает горячие клавиши, открывает и закрывает программы, работает с файлами внутри выбранной папки и снимает экран.</li>
-              <li>Встроенные действия в браузере ПК: диагностика сервера, чтение публичных HTTPS-страниц, создание и скачивание файлов, открытие проверенных ссылок, показ экрана с разрешения.</li>
-              <li>Настройки и разрешения компьютера сохраняются на сервере и не сбрасываются после перезахода.</li>
+              <li>Через помощник <span className="font-mono">codex-agent-desktop.mjs --all</span> агент реально двигает мышь, кликает, перетаскивает, прокручивает, печатает (включая кириллицу), нажимает горячие клавиши, открывает/закрывает программы, работает с файлами и выполняет команды терминала внутри рабочей папки.</li>
+              <li>Автономный цикл со зрением: после каждого действия агент получает свежий снимок экрана (с учётом Retina/HiDPI масштабирования), сам проверяет результат и выбирает следующий шаг до выполнения задачи — без вашего присутствия.</li>
+              <li>Встроенный браузерный режим работает без установки скрипта (диагностика сервера, чтение HTTPS-страниц, файлы), но не может двигать системную мышь.</li>
+              <li>Разрешения и привязка сохраняются на сервере и в <span className="font-mono">~/.codex-agent/config.json</span>.</li>
             </ul>
           </div>
 
           <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 space-y-1.5">
-            <div className="font-semibold text-amber-200">Ограничения</div>
+            <div className="font-semibold text-amber-200">Ограничения и безопасность</div>
             <ul className="list-disc ml-4 space-y-1 text-amber-100/90 text-[11px]">
               <li>CODEX AGENT доступен только на компьютере — подключение телефонов (iOS / Android) отключено.</li>
-              <li>Агент не обходит CAPTCHA, авторизацию и двухфакторную защиту; опасные действия всегда требуют подтверждения.</li>
+              <li>На macOS для реальной мыши и снимков экрана требуются системные разрешения Универсальный доступ (Accessibility) и Запись экрана (Screen Recording).</li>
+              <li>Агент всегда останавливается и передаёт управление вам при CAPTCHA, входе в аккаунт, 2FA или оплате. Аварийная остановка доступна в любой момент.</li>
             </ul>
           </div>
         </div>

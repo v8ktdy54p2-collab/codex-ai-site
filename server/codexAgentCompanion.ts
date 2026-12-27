@@ -10,29 +10,38 @@ export function buildDesktopCompanionScript(serverOrigin: string): string {
 
   return `#!/usr/bin/env node
 /**
- * CODEX AGENT — локальный агент-компаньон для компьютера разработчика.
- * Работает только на вашем компьютере и подключается к серверу Codex AI
- * по одноразовому коду подключения с явными разрешениями.
+ * CODEX AGENT v2.0 — локальный агент-компаньон для компьютера разработчика.
+ * Поддерживает реальное управление мышью (перемещение, клик, перетаскивание, прокрутка),
+ * клавиатурой (включая кириллицу и горячие клавиши), окнами, файлами, снимками экрана
+ * и командами терминала внутри выбранной папки --workspace.
  *
- * Запуск для подключения (первый раз):
- *   node codex-agent-desktop.mjs --server "${safeOrigin}" --pair XXXXX-XXXXX --name "Мой ПК" --workspace "." --allow-screen --allow-files --allow-apps
+ * Первый запуск (всё включено):
+ *   node codex-agent-desktop.mjs --server "${safeOrigin}" --pair XXXXX-XXXXX --name "Мой ПК" --workspace "." --all
  *
- * Дополнительные флаги разрешений:
- *   --allow-screen   разрешить захват экрана в реальном времени
- *   --allow-files    разрешить операции с файлами ТОЛЬКО внутри --workspace
- *   --allow-apps     разрешить открытие безопасных http/https ссылок и приложений
- *   --allow-input    разрешить ввод с клавиатуры / клики (macOS Accessibility / xdotool / PowerShell)
- *   --allow-browser  разрешить браузерную автоматизацию (если локально установлен playwright)
- *   --allow-project  разрешить диагностику проекта (tsc --noEmit / npm run lint) внутри --workspace
+ * Повторный запуск (разрешения и токен подхватываются автоматически):
+ *   node codex-agent-desktop.mjs
+ *
+ * Отдельные флаги разрешений:
+ *   --all            включить все разрешения на этом ПК (экран, мышь/клавиатура, файлы, программы, браузер, проект, команды)
+ *   --allow-screen   захват экрана в реальном времени (для ИИ-зрения)
+ *   --allow-input    мышь и клавиатура (move, click, drag, scroll, type, hotkey)
+ *   --allow-files    файлы и папки внутри --workspace
+ *   --allow-apps     открытие и закрытие программ и http/https ссылок
+ *   --allow-browser  браузерные действия и чтение публичных HTTPS-страниц
+ *   --allow-project  диагностика и сборка проекта внутри --workspace
+ *   --allow-shell    выполнение команд терминала внутри --workspace
+ *   --revoke-all     сбросить сохранённые разрешения
  *
  * Требования: Node.js >= 20.
+ * macOS: выдайте терминалу разрешения в
+ *   Системные настройки -> Конфиденциальность и безопасность -> Универсальный доступ и Запись экрана.
  */
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import dns from 'node:dns';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -58,14 +67,66 @@ const args = parseArgs(process.argv.slice(2));
 const CONFIG_DIR = path.join(os.homedir(), '.codex-agent');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 
-const perms = {
-  screenView: Boolean(args['allow-screen']),
-  fileSystem: Boolean(args['allow-files']),
-  appsControl: Boolean(args['allow-apps']),
-  mouseKeyboard: Boolean(args['allow-input']),
-  browserAutomation: Boolean(args['allow-browser']),
-  projectRepair: Boolean(args['allow-project']),
-};
+let savedConfig = null;
+if (fs.existsSync(CONFIG_FILE)) {
+  try {
+    savedConfig = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  } catch {
+    savedConfig = null;
+  }
+}
+
+const hasExplicitPermFlag = Boolean(
+  args.all ||
+  args['revoke-all'] ||
+  args['allow-screen'] ||
+  args['allow-files'] ||
+  args['allow-apps'] ||
+  args['allow-input'] ||
+  args['allow-browser'] ||
+  args['allow-project'] ||
+  args['allow-shell']
+);
+
+const perms = args['revoke-all']
+  ? {
+      screenView: false,
+      fileSystem: false,
+      appsControl: false,
+      mouseKeyboard: false,
+      browserAutomation: false,
+      projectRepair: false,
+      shellAccess: false,
+    }
+  : hasExplicitPermFlag
+    ? {
+        screenView: Boolean(args.all || args['allow-screen']),
+        fileSystem: Boolean(args.all || args['allow-files']),
+        appsControl: Boolean(args.all || args['allow-apps']),
+        mouseKeyboard: Boolean(args.all || args['allow-input']),
+        browserAutomation: Boolean(args.all || args['allow-browser']),
+        projectRepair: Boolean(args.all || args['allow-project']),
+        shellAccess: Boolean(args.all || args['allow-shell']),
+      }
+    : savedConfig && savedConfig.perms
+      ? {
+          screenView: Boolean(savedConfig.perms.screenView),
+          fileSystem: Boolean(savedConfig.perms.fileSystem),
+          appsControl: Boolean(savedConfig.perms.appsControl),
+          mouseKeyboard: Boolean(savedConfig.perms.mouseKeyboard),
+          browserAutomation: Boolean(savedConfig.perms.browserAutomation),
+          projectRepair: Boolean(savedConfig.perms.projectRepair),
+          shellAccess: Boolean(savedConfig.perms.shellAccess),
+        }
+      : {
+          screenView: false,
+          fileSystem: false,
+          appsControl: false,
+          mouseKeyboard: false,
+          browserAutomation: false,
+          projectRepair: false,
+          shellAccess: false,
+        };
 
 const grantedList = Object.entries(perms)
   .filter(([, v]) => v)
@@ -77,7 +138,13 @@ function getPlatform() {
   return 'linux';
 }
 
-const WORKSPACE_ROOT = fs.realpathSync(path.resolve(String(args.workspace || process.cwd())));
+const rawWorkspace = String(args.workspace || (savedConfig && savedConfig.workspace) || process.cwd());
+const WORKSPACE_ROOT = fs.realpathSync(path.resolve(rawWorkspace));
+
+function saveConfigFile(obj) {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 });
+}
 
 function resolveSafeWorkspacePath(relOrAbs) {
   if (typeof relOrAbs !== 'string' || !relOrAbs.trim() || relOrAbs.includes('\\0')) {
@@ -113,27 +180,85 @@ async function apiJson(serverUrl, endpoint, body, deviceToken) {
   return data;
 }
 
+let cachedScreenSize = { width: 1920, height: 1080, originX: 0, originY: 0, checkedAt: 0 };
+
+async function getLogicalScreenSize(force = false) {
+  if (!force && Date.now() - cachedScreenSize.checkedAt < 120000) {
+    return cachedScreenSize;
+  }
+  const platform = getPlatform();
+  try {
+    if (platform === 'macos') {
+      const jxa = 'ObjC.import("AppKit"); const f = $.NSScreen.mainScreen.frame; JSON.stringify({ w: Math.round(f.size.width), h: Math.round(f.size.height) });';
+      const { stdout } = await execFileAsync('osascript', ['-l', 'JavaScript', '-e', jxa], { timeout: 4000 });
+      const parsed = JSON.parse(stdout.trim());
+      if (parsed.w > 100 && parsed.h > 100) {
+        cachedScreenSize = { width: parsed.w, height: parsed.h, originX: 0, originY: 0, checkedAt: Date.now() };
+      }
+    } else if (platform === 'windows') {
+      const ps = 'Add-Type -AssemblyName System.Windows.Forms; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; Write-Output "$($b.Width),$($b.Height),$($b.Left),$($b.Top)"';
+      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 5000 });
+      const [w, h, ox, oy] = stdout.trim().split(',').map(Number);
+      if (w > 100 && h > 100) {
+        cachedScreenSize = { width: w, height: h, originX: ox || 0, originY: oy || 0, checkedAt: Date.now() };
+      }
+    } else {
+      const { stdout } = await execFileAsync('xdotool', ['getdisplaygeometry'], { timeout: 4000 });
+      const [w, h] = stdout.trim().split(/\\s+/).map(Number);
+      if (w > 100 && h > 100) {
+        cachedScreenSize = { width: w, height: h, originX: 0, originY: 0, checkedAt: Date.now() };
+      }
+    }
+  } catch {
+    // keep cached size
+  }
+  return cachedScreenSize;
+}
+
+async function resolveCoords(p, xKey = 'x', yKey = 'y', nxKey = 'normX', nyKey = 'normY') {
+  const screen = await getLogicalScreenSize();
+  const nx = p[nxKey];
+  const ny = p[nyKey];
+  if (nx !== undefined && ny !== undefined && Number.isFinite(Number(nx)) && Number.isFinite(Number(ny))) {
+    const cx = Math.max(0, Math.min(1000, Number(nx)));
+    const cy = Math.max(0, Math.min(1000, Number(ny)));
+    return {
+      x: Math.round(screen.originX + (cx / 1000) * screen.width),
+      y: Math.round(screen.originY + (cy / 1000) * screen.height),
+      screen,
+    };
+  }
+  return {
+    x: normalizeCoord(p[xKey], xKey),
+    y: normalizeCoord(p[yKey], yKey),
+    screen,
+  };
+}
+
 async function captureScreenJpegBase64() {
   const platform = getPlatform();
+  const screen = await getLogicalScreenSize();
   const tmpFile = path.join(os.tmpdir(), \`codex-agent-shot-\${process.pid}-\${Date.now()}.jpg\`);
   try {
     if (platform === 'macos') {
-      await execFileAsync('screencapture', ['-x', '-t', 'jpg', tmpFile], { timeout: 8000 });
+      await execFileAsync('screencapture', ['-x', '-t', 'jpg', tmpFile], { timeout: 6000 });
+      // Always downscale Retina/4K frames to 1024px JPEG q52 (~60-110KB) for fast upload & Vision inference
+      await execFileAsync('sips', ['-Z', '1024', '-s', 'formatOptions', '52', tmpFile], { timeout: 5000 }).catch(() => {});
     } else if (platform === 'windows') {
-      const psScript = \`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $bmp.Save('\${tmpFile.replace(/'/g, "''")}',[System.Drawing.Imaging.ImageFormat]::Jpeg); $g.Dispose(); $bmp.Dispose();\`;
-      await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 10000 });
+      const psScript = \`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $tw=[Math]::Min(1024,$b.Width); $th=[int]($b.Height*($tw/$b.Width)); $out=New-Object System.Drawing.Bitmap($tw,$th); $g2=[System.Drawing.Graphics]::FromImage($out); $g2.InterpolationMode=[System.Drawing.Drawing2D.InterpolationMode]::Bilinear; $g2.DrawImage($bmp,0,0,$tw,$th); $enc=[System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }; $ep=New-Object System.Drawing.Imaging.EncoderParameters(1); $ep.Param[0]=New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, 52L); $out.Save('\${tmpFile.replace(/'/g, "''")}',$enc,$ep); $g2.Dispose(); $out.Dispose(); $g.Dispose(); $bmp.Dispose();\`;
+      await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 9000 });
     } else {
       try {
-        await execFileAsync('scrot', ['-q', '65', tmpFile], { timeout: 8000 });
+        await execFileAsync('scrot', ['-q', '52', tmpFile], { timeout: 6000 });
       } catch {
-        await execFileAsync('import', ['-window', 'root', '-quality', '65', tmpFile], { timeout: 8000 });
+        await execFileAsync('import', ['-window', 'root', '-resize', '1024x>', '-quality', '52', tmpFile], { timeout: 6000 });
       }
     }
     const buf = fs.readFileSync(tmpFile);
     if (buf.length > 1_450_000) {
       return null;
     }
-    return { mimeType: 'image/jpeg', dataBase64: buf.toString('base64') };
+    return { mimeType: 'image/jpeg', dataBase64: buf.toString('base64'), width: screen.width, height: screen.height };
   } finally {
     try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
   }
@@ -157,8 +282,10 @@ const KEY_ALIAS_MAC = {
   shift: 'shift down',
 };
 const KEY_CODE_MAC = {
-  enter: 36, return: 36, tab: 48, space: 49, backspace: 51, delete: 51, escape: 53, esc: 53,
+  enter: 36, return: 36, tab: 48, space: 49, backspace: 51, delete: 117, escape: 53, esc: 53,
   left: 123, right: 124, down: 125, up: 126,
+  home: 115, end: 119, pageup: 116, pagedown: 121,
+  f1: 122, f2: 120, f3: 99, f4: 118, f5: 96, f6: 97, f7: 98, f8: 100, f9: 101, f10: 109, f11: 103, f12: 111,
 };
 const KEY_ALIAS_XDO = {
   cmd: 'super', command: 'super', meta: 'super', super: 'super',
@@ -166,6 +293,7 @@ const KEY_ALIAS_XDO = {
   enter: 'Return', return: 'Return', tab: 'Tab', space: 'space',
   backspace: 'BackSpace', delete: 'Delete', escape: 'Escape', esc: 'Escape',
   left: 'Left', right: 'Right', down: 'Down', up: 'Up',
+  home: 'Home', end: 'End', pageup: 'Prior', pagedown: 'Next',
 };
 const KEY_ALIAS_WIN = {
   cmd: '^', command: '^', meta: '^', super: '^',
@@ -173,6 +301,7 @@ const KEY_ALIAS_WIN = {
   enter: '{ENTER}', return: '{ENTER}', tab: '{TAB}', space: ' ',
   backspace: '{BACKSPACE}', delete: '{DELETE}', escape: '{ESC}', esc: '{ESC}',
   left: '{LEFT}', right: '{RIGHT}', down: '{DOWN}', up: '{UP}',
+  home: '{HOME}', end: '{END}', pageup: '{PGUP}', pagedown: '{PGDN}',
 };
 
 function escapeWinSendKeys(raw) {
@@ -181,7 +310,7 @@ function escapeWinSendKeys(raw) {
 
 function normalizeSafeAppName(raw) {
   const name = String(raw || '').trim();
-  if (!name || name.length > 64 || !/^[a-zA-Z0-9._\\-\\s\\u0400-\\u04FF]+$/.test(name)) {
+  if (!name || name.length > 80 || !/^[a-zA-Z0-9._\\-\\s\\u0400-\\u04FF]+$/.test(name)) {
     throw new Error('Недопустимое имя приложения.');
   }
   return name;
@@ -189,8 +318,8 @@ function normalizeSafeAppName(raw) {
 
 function normalizeCoord(val, label) {
   const n = Number(val);
-  if (!Number.isFinite(n) || n < 0 || n > 10000) {
-    throw new Error(\`Некорректная координата \${label} (нужно число от 0 до 10000).\`);
+  if (!Number.isFinite(n) || n < -4000 || n > 12000) {
+    throw new Error(\`Некорректная координата \${label} (нужно число от -4000 до 12000).\`);
   }
   return Math.round(n);
 }
@@ -253,32 +382,92 @@ async function assertPublicHttpsUrl(rawUrl) {
   return parsed;
 }
 
-async function performMouseClick(x, y, button, doubleClick) {
+async function runMacJxa(script) {
+  await execFileAsync('osascript', ['-l', 'JavaScript', '-e', script], { timeout: 8000 });
+}
+
+async function performMouseMove(x, y) {
   const platform = getPlatform();
-  const btn = button === 'right' ? 'right' : 'left';
   if (platform === 'macos') {
-    const py = [
-      'import Quartz, time',
-      \`p = (\${x}, \${y})\`,
-      'Quartz.CGWarpMouseCursorPosition(p)',
-      \`down_t = Quartz.kCGEventRightMouseDown if "\${btn}"=="right" else Quartz.kCGEventLeftMouseDown\`,
-      \`up_t = Quartz.kCGEventRightMouseUp if "\${btn}"=="right" else Quartz.kCGEventLeftMouseUp\`,
-      \`btn_id = Quartz.kCGMouseButtonRight if "\${btn}"=="right" else Quartz.kCGMouseButtonLeft\`,
-      \`for _ in range(\${doubleClick ? 2 : 1}):\`,
-      '  d = Quartz.CGEventCreateMouseEvent(None, down_t, p, btn_id)',
-      '  u = Quartz.CGEventCreateMouseEvent(None, up_t, p, btn_id)',
-      '  Quartz.CGEventPost(Quartz.kCGHIDEventTap, d)',
-      '  Quartz.CGEventPost(Quartz.kCGHIDEventTap, u)',
-      '  time.sleep(0.05)',
-    ].join('\\n');
+    const jxa = [
+      'ObjC.import("CoreGraphics");',
+      \`const pt = $.CGPointMake(\${x}, \${y});\`,
+      '$.CGWarpMouseCursorPosition(pt);',
+      'const ev = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);',
+      '$.CGEventPost($.kCGHIDEventTap, ev);',
+    ].join(' ');
     try {
-      await execFileAsync('python3', ['-c', py], { timeout: 6000 });
+      await runMacJxa(jxa);
     } catch {
-      await execFileAsync('cliclick', [btn === 'right' ? \`rc:\${x},\${y}\` : doubleClick ? \`dc:\${x},\${y}\` : \`c:\${x},\${y}\`], { timeout: 6000 });
+      await execFileAsync('cliclick', [\`m:\${x},\${y}\`], { timeout: 5000 });
     }
   } else if (platform === 'windows') {
-    const downFlag = btn === 'right' ? '0x0008' : '0x0002';
-    const upFlag = btn === 'right' ? '0x0010' : '0x0004';
+    const ps = [
+      'Add-Type -TypeDefinition "using System; using System.Runtime.InteropServices; public class M { [DllImport(\\"user32.dll\\")] public static extern bool SetCursorPos(int x, int y); }"',
+      \`[M]::SetCursorPos(\${x}, \${y}) | Out-Null\`,
+    ].join('; ');
+    await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 8000 });
+  } else {
+    try {
+      await execFileAsync('xdotool', ['mousemove', '--sync', String(x), String(y)], { timeout: 5000 });
+    } catch {
+      await execFileAsync('ydotool', ['mousemove', '--absolute', '-x', String(x), '-y', String(y)], { timeout: 5000 });
+    }
+  }
+}
+
+async function performMouseClick(x, y, button, doubleClick) {
+  const platform = getPlatform();
+  const btn = button === 'right' ? 'right' : button === 'middle' ? 'middle' : 'left';
+  if (platform === 'macos') {
+    const downEnum = btn === 'right' ? 'kCGEventRightMouseDown' : btn === 'middle' ? 'kCGEventOtherMouseDown' : 'kCGEventLeftMouseDown';
+    const upEnum = btn === 'right' ? 'kCGEventRightMouseUp' : btn === 'middle' ? 'kCGEventOtherMouseUp' : 'kCGEventLeftMouseUp';
+    const btnEnum = btn === 'right' ? 'kCGMouseButtonRight' : btn === 'middle' ? 'kCGMouseButtonCenter' : 'kCGMouseButtonLeft';
+    const reps = doubleClick ? 2 : 1;
+    const jxa = [
+      'ObjC.import("CoreGraphics");',
+      'ObjC.import("unistd");',
+      \`const pt = $.CGPointMake(\${x}, \${y});\`,
+      'const mv = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);',
+      '$.CGEventPost($.kCGHIDEventTap, mv);',
+      '$.usleep(8000);',
+      \`for (let i = 1; i <= \${reps}; i++) {\`,
+      \`  const d = $.CGEventCreateMouseEvent(null, $.\${downEnum}, pt, $.\${btnEnum});\`,
+      \`  const u = $.CGEventCreateMouseEvent(null, $.\${upEnum}, pt, $.\${btnEnum});\`,
+      '  $.CGEventSetIntegerValueField(d, $.kCGMouseEventClickState, i);',
+      '  $.CGEventSetIntegerValueField(u, $.kCGMouseEventClickState, i);',
+      '  $.CGEventPost($.kCGHIDEventTap, d);',
+      '  $.usleep(12000);',
+      '  $.CGEventPost($.kCGHIDEventTap, u);',
+      '  $.usleep(15000);',
+      '}',
+    ].join(' ');
+    try {
+      await runMacJxa(jxa);
+    } catch {
+      const py = [
+        'import Quartz, time',
+        \`p = (\${x}, \${y})\`,
+        'Quartz.CGWarpMouseCursorPosition(p)',
+        \`down_t = Quartz.kCGEventRightMouseDown if "\${btn}"=="right" else Quartz.kCGEventLeftMouseDown\`,
+        \`up_t = Quartz.kCGEventRightMouseUp if "\${btn}"=="right" else Quartz.kCGEventLeftMouseUp\`,
+        \`btn_id = Quartz.kCGMouseButtonRight if "\${btn}"=="right" else Quartz.kCGMouseButtonLeft\`,
+        \`for _ in range(\${reps}):\`,
+        '  d = Quartz.CGEventCreateMouseEvent(None, down_t, p, btn_id)',
+        '  u = Quartz.CGEventCreateMouseEvent(None, up_t, p, btn_id)',
+        '  Quartz.CGEventPost(Quartz.kCGHIDEventTap, d)',
+        '  Quartz.CGEventPost(Quartz.kCGHIDEventTap, u)',
+        '  time.sleep(0.05)',
+      ].join('\\n');
+      try {
+        await execFileAsync('python3', ['-c', py], { timeout: 6000 });
+      } catch {
+        await execFileAsync('cliclick', [btn === 'right' ? \`rc:\${x},\${y}\` : doubleClick ? \`dc:\${x},\${y}\` : \`c:\${x},\${y}\`], { timeout: 6000 });
+      }
+    }
+  } else if (platform === 'windows') {
+    const downFlag = btn === 'right' ? '0x0008' : btn === 'middle' ? '0x0020' : '0x0002';
+    const upFlag = btn === 'right' ? '0x0010' : btn === 'middle' ? '0x0040' : '0x0004';
     const reps = doubleClick ? 2 : 1;
     const ps = [
       'Add-Type -TypeDefinition @"',
@@ -289,13 +478,123 @@ async function performMouseClick(x, y, button, doubleClick) {
       '}',
       '"@',
       \`[M]::SetCursorPos(\${x}, \${y}) | Out-Null\`,
-      \`for ($i=0; $i -lt \${reps}; $i++) { [M]::mouse_event(\${downFlag}, 0, 0, 0, 0); [M]::mouse_event(\${upFlag}, 0, 0, 0, 0); Start-Sleep -Milliseconds 60 }\`,
+      'Start-Sleep -Milliseconds 10',
+      \`for ($i=0; $i -lt \${reps}; $i++) { [M]::mouse_event(\${downFlag}, 0, 0, 0, 0); Start-Sleep -Milliseconds 15; [M]::mouse_event(\${upFlag}, 0, 0, 0, 0); Start-Sleep -Milliseconds 20 }\`,
     ].join('\\n');
     await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 8000 });
   } else {
-    const xBtn = btn === 'right' ? '3' : '1';
-    await execFileAsync('xdotool', ['mousemove', '--sync', String(x), String(y)], { timeout: 5000 });
-    await execFileAsync('xdotool', ['click', '--repeat', doubleClick ? '2' : '1', xBtn], { timeout: 5000 });
+    const xBtn = btn === 'right' ? '3' : btn === 'middle' ? '2' : '1';
+    try {
+      await execFileAsync('xdotool', ['mousemove', '--sync', String(x), String(y)], { timeout: 5000 });
+      await execFileAsync('xdotool', ['click', '--repeat', doubleClick ? '2' : '1', xBtn], { timeout: 5000 });
+    } catch {
+      await execFileAsync('ydotool', ['mousemove', '--absolute', '-x', String(x), '-y', String(y)], { timeout: 5000 });
+      await execFileAsync('ydotool', ['click', btn === 'right' ? '0xC1' : '0xC0'], { timeout: 5000 });
+    }
+  }
+}
+
+async function performMouseDrag(x1, y1, x2, y2) {
+  const platform = getPlatform();
+  if (platform === 'macos') {
+    const jxa = [
+      'ObjC.import("CoreGraphics");',
+      'ObjC.import("unistd");',
+      \`const start = $.CGPointMake(\${x1}, \${y1});\`,
+      \`const end = $.CGPointMake(\${x2}, \${y2});\`,
+      '$.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, start, $.kCGMouseButtonLeft));',
+      '$.usleep(15000);',
+      'for (let i = 1; i <= 8; i++) {',
+      '  const px = start.x + (end.x - start.x) * (i / 8);',
+      '  const py = start.y + (end.y - start.y) * (i / 8);',
+      '  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDragged, $.CGPointMake(px, py), $.kCGMouseButtonLeft));',
+      '  $.usleep(8000);',
+      '}',
+      '$.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, end, $.kCGMouseButtonLeft));',
+    ].join(' ');
+    await runMacJxa(jxa);
+  } else if (platform === 'windows') {
+    const ps = [
+      'Add-Type -TypeDefinition @"',
+      'using System; using System.Runtime.InteropServices;',
+      'public class M {',
+      '  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);',
+      '  [DllImport("user32.dll")] public static extern void mouse_event(int f, int dx, int dy, int d, int e);',
+      '}',
+      '"@',
+      \`[M]::SetCursorPos(\${x1}, \${y1}) | Out-Null\`,
+      'Start-Sleep -Milliseconds 15',
+      '[M]::mouse_event(0x0002, 0, 0, 0, 0)',
+      'for ($i=1; $i -le 8; $i++) {',
+      \`  $px=[int](\${x1} + (\${x2}-\${x1})*$i/8); $py=[int](\${y1} + (\${y2}-\${y1})*$i/8)\`,
+      '  [M]::SetCursorPos($px, $py) | Out-Null; Start-Sleep -Milliseconds 8',
+      '}',
+      '[M]::mouse_event(0x0004, 0, 0, 0, 0)',
+    ].join('\\n');
+    await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 10000 });
+  } else {
+    await execFileAsync('xdotool', ['mousemove', '--sync', String(x1), String(y1), 'mousedown', '1', 'mousemove', '--sync', String(x2), String(y2), 'mouseup', '1'], { timeout: 8000 });
+  }
+}
+
+async function performMouseScroll(deltaY, deltaX) {
+  const dy = Math.max(-20, Math.min(20, Math.round(Number(deltaY) || 0)));
+  const dx = Math.max(-20, Math.min(20, Math.round(Number(deltaX) || 0)));
+  const platform = getPlatform();
+  if (platform === 'macos') {
+    const jxa = [
+      'ObjC.import("CoreGraphics");',
+      \`const ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 2, \${dy}, \${dx});\`,
+      '$.CGEventPost($.kCGHIDEventTap, ev);',
+    ].join(' ');
+    await runMacJxa(jxa);
+  } else if (platform === 'windows') {
+    const wheelAmount = dy * 120;
+    const ps = [
+      'Add-Type -TypeDefinition "using System; using System.Runtime.InteropServices; public class M { [DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f, int dx, int dy, int d, int e); }"',
+      \`[M]::mouse_event(0x0800, 0, 0, \${wheelAmount}, 0)\`,
+    ].join('; ');
+    await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 6000 });
+  } else {
+    const btn = dy < 0 ? '5' : '4';
+    const reps = Math.max(1, Math.min(10, Math.abs(dy) || 3));
+    await execFileAsync('xdotool', ['click', '--repeat', String(reps), btn], { timeout: 5000 });
+  }
+}
+
+async function performTypeText(rawText) {
+  const text = String(rawText || '').slice(0, 1500);
+  if (!text) throw new Error('Пустой текст для ввода.');
+  const platform = getPlatform();
+  const hasNonAsciiOrMultiline = /[^\\x20-\\x7E]/.test(text);
+
+  if (platform === 'macos') {
+    if (hasNonAsciiOrMultiline || text.length > 20) {
+      // Instant paste via pbcopy + Cmd+V (much faster than keystroke for Cyrillic & long text)
+      await new Promise((resolve, reject) => {
+        const pb = spawn('pbcopy');
+        pb.on('error', reject);
+        pb.on('close', (code) => (code === 0 ? resolve() : reject(new Error('pbcopy failed'))));
+        pb.stdin.write(text, 'utf8');
+        pb.stdin.end();
+      });
+      await execFileAsync('osascript', ['-e', 'tell application "System Events" to keystroke "v" using {command down}'], { timeout: 5000 });
+    } else {
+      const escaped = text.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+      await execFileAsync('osascript', ['-e', \`tell application "System Events" to keystroke "\${escaped}"\`], { timeout: 5000 });
+    }
+  } else if (platform === 'linux') {
+    await execFileAsync('xdotool', ['type', '--clearmodifiers', '--delay', '0', '--', text], { timeout: 8000 });
+  } else {
+    if (hasNonAsciiOrMultiline || text.length > 25) {
+      const b64 = Buffer.from(text, 'utf8').toString('base64');
+      const ps = \`$t=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('\${b64}')); Set-Clipboard -Value $t; Start-Sleep -Milliseconds 15; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')\`;
+      await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 7000 });
+    } else {
+      const safeText = escapeWinSendKeys(text).replace(/'/g, "''");
+      const ps = \`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('\${safeText}')\`;
+      await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 6000 });
+    }
   }
 }
 
@@ -338,16 +637,38 @@ async function performHotkey(rawKeys) {
   }
 }
 
+async function runShellCommand(commandText) {
+  const cmd = String(commandText || '').trim();
+  if (!cmd) throw new Error('Пустая команда.');
+  const platform = getPlatform();
+  const opts = { cwd: WORKSPACE_ROOT, timeout: 60_000, maxBuffer: 2 * 1024 * 1024 };
+  let res;
+  if (platform === 'windows') {
+    res = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', cmd], opts);
+  } else {
+    res = await execFileAsync('/bin/sh', ['-lc', cmd], opts);
+  }
+  const combined = ((res.stdout || '') + '\\n' + (res.stderr || '')).trim();
+  return combined.slice(0, 1200) || 'Команда выполнена (вывод пуст).';
+}
+
+async function maybeCaptureFrame(skipFrame, delayMs = 150) {
+  if (!perms.screenView || skipFrame) return null;
+  if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+  return captureScreenJpegBase64().catch(() => null);
+}
+
 async function executeCommand(cmd) {
   const p = cmd.params || {};
+  const skipFrame = p._skipFrame === true;
   const platform = getPlatform();
 
   switch (cmd.actionType) {
     case 'desktop_screenshot': {
-      if (!perms.screenView) throw new Error('Не выдано разрешение --allow-screen.');
+      if (!perms.screenView) throw new Error('Не выдано разрешение --allow-screen (перезапустите помощник с --all).');
       const shot = await captureScreenJpegBase64();
-      if (!shot) throw new Error('Не удалось захватить экран или файл больше 1.5 МБ.');
-      return { ok: true, summary: 'Снимок экрана отправлен.', frame: shot };
+      if (!shot) throw new Error('Не удалось захватить экран (проверьте разрешение «Запись экрана» в ОС).');
+      return { ok: true, summary: \`Снимок экрана отправлен (\${shot.width}×\${shot.height}).\`, frame: shot };
     }
 
     case 'browser_open':
@@ -357,7 +678,8 @@ async function executeCommand(cmd) {
       }
       const targetUrl = String(p.url || '');
       await openSafeUrl(targetUrl);
-      return { ok: true, summary: \`Открыта ссылка: \${targetUrl}\` };
+      const shot = await maybeCaptureFrame(skipFrame, 280);
+      return { ok: true, summary: \`Открыта ссылка: \${targetUrl}\`, ...(shot ? { frame: shot } : {}) };
     }
 
     case 'browser_extract': {
@@ -365,7 +687,7 @@ async function executeCommand(cmd) {
       let resp = null;
       for (let hop = 0; hop <= 3; hop++) {
         resp = await fetch(parsed.toString(), {
-          headers: { 'User-Agent': 'CodexAgentDesktop/1.3' },
+          headers: { 'User-Agent': 'CodexAgentDesktop/2.0' },
           signal: AbortSignal.timeout(8000),
           redirect: 'manual',
         });
@@ -394,7 +716,8 @@ async function executeCommand(cmd) {
       if (platform === 'macos') await execFileAsync('open', ['-a', appName]);
       else if (platform === 'windows') await execFileAsync('cmd.exe', ['/c', 'start', '', appName]);
       else await execFileAsync(appName, []);
-      return { ok: true, summary: \`Приложение запущено: \${appName}\` };
+      const shot = await maybeCaptureFrame();
+      return { ok: true, summary: \`Приложение запущено: \${appName}\`, ...(shot ? { frame: shot } : {}) };
     }
 
     case 'desktop_close_app': {
@@ -409,42 +732,74 @@ async function executeCommand(cmd) {
       } else {
         await execFileAsync('pkill', ['-x', appName], { timeout: 6000 });
       }
-      return { ok: true, summary: \`Приложение закрыто: \${appName}\` };
+      const shot = await maybeCaptureFrame(skipFrame, 280);
+      return { ok: true, summary: \`Приложение закрыто: \${appName}\`, ...(shot ? { frame: shot } : {}) };
     }
 
-    case 'desktop_click': {
-      if (!perms.mouseKeyboard) throw new Error('Не выдано разрешение --allow-input.');
-      const x = normalizeCoord(p.x, 'x');
-      const y = normalizeCoord(p.y, 'y');
-      const btn = p.button === 'right' ? 'right' : 'left';
+    case 'desktop_move': {
+      if (!perms.mouseKeyboard) throw new Error('Не выдано разрешение --allow-input (перезапустите помощник с --all).');
+      const { x, y } = await resolveCoords(p, 'x', 'y', 'normX', 'normY');
+      await performMouseMove(x, y);
+      const shot = await maybeCaptureFrame(skipFrame, 120);
+      return { ok: true, summary: \`Курсор перемещён в (\${x}, \${y}).\`, ...(shot ? { frame: shot } : {}) };
+    }
+
+    case 'desktop_click':
+    case 'browser_click': {
+      if (!perms.mouseKeyboard) throw new Error('Не выдано разрешение --allow-input (перезапустите помощник с --all).');
+      const { x, y } = await resolveCoords(p, 'x', 'y', 'normX', 'normY');
+      const btn = p.button === 'right' ? 'right' : p.button === 'middle' ? 'middle' : 'left';
       const dbl = p.double === true || p.clicks === 2;
       await performMouseClick(x, y, btn, dbl);
-      const shot = perms.screenView ? await captureScreenJpegBase64().catch(() => null) : null;
+      const shot = await maybeCaptureFrame(skipFrame, 150);
       return { ok: true, summary: \`Выполнен \${dbl ? 'двойной ' : ''}клик (\${btn}) в (\${x}, \${y}).\`, ...(shot ? { frame: shot } : {}) };
+    }
+
+    case 'desktop_drag': {
+      if (!perms.mouseKeyboard) throw new Error('Не выдано разрешение --allow-input.');
+      const start = await resolveCoords(p, 'fromX', 'fromY', 'normFromX', 'normFromY');
+      const end = await resolveCoords(p, 'toX', 'toY', 'normToX', 'normToY');
+      await performMouseDrag(start.x, start.y, end.x, end.y);
+      const shot = await maybeCaptureFrame(skipFrame, 150);
+      return { ok: true, summary: \`Перетаскивание из (\${start.x}, \${start.y}) в (\${end.x}, \${end.y}).\`, ...(shot ? { frame: shot } : {}) };
+    }
+
+    case 'desktop_scroll': {
+      if (!perms.mouseKeyboard) throw new Error('Не выдано разрешение --allow-input.');
+      const dir = String(p.direction || '').toLowerCase();
+      const amount = Math.max(1, Math.min(20, Math.round(Number(p.amount || 5))));
+      const dy = p.deltaY !== undefined ? Number(p.deltaY) : dir === 'down' ? -amount : dir === 'up' ? amount : -5;
+      const dx = p.deltaX !== undefined ? Number(p.deltaX) : dir === 'right' ? -amount : dir === 'left' ? amount : 0;
+      await performMouseScroll(dy, dx);
+      const shot = await maybeCaptureFrame(skipFrame, 150);
+      return { ok: true, summary: \`Прокрутка (dx=\${dx}, dy=\${dy}).\`, ...(shot ? { frame: shot } : {}) };
     }
 
     case 'desktop_hotkey': {
       if (!perms.mouseKeyboard) throw new Error('Не выдано разрешение --allow-input.');
       await performHotkey(p.keys || p.hotkey || p.combination);
-      const shot = perms.screenView ? await captureScreenJpegBase64().catch(() => null) : null;
+      const shot = await maybeCaptureFrame(skipFrame, 150);
       return { ok: true, summary: \`Нажата комбинация клавиш: \${Array.isArray(p.keys) ? p.keys.join('+') : String(p.keys || p.hotkey || p.combination)}\`, ...(shot ? { frame: shot } : {}) };
     }
 
-    case 'desktop_type': {
+    case 'desktop_type':
+    case 'browser_type': {
       if (!perms.mouseKeyboard) throw new Error('Не выдано разрешение --allow-input.');
-      const text = String(p.text || '').slice(0, 500);
-      if (!text) throw new Error('Пустой текст для ввода.');
-      if (platform === 'macos') {
-        const escaped = text.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
-        await execFileAsync('osascript', ['-e', \`tell application "System Events" to keystroke "\${escaped}"\`], { timeout: 8000 });
-      } else if (platform === 'linux') {
-        await execFileAsync('xdotool', ['type', '--clearmodifiers', '--', text], { timeout: 8000 });
-      } else {
-        const safeText = escapeWinSendKeys(text).replace(/'/g, "''");
-        const ps = \`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('\${safeText}')\`;
-        await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 8000 });
+      const text = String(p.text || '').slice(0, 1500);
+      await performTypeText(text);
+      if (p.pressEnter === true) {
+        await new Promise((r) => setTimeout(r, 30));
+        await performHotkey('enter');
       }
-      return { ok: true, summary: \`Введён текст (\${text.length} симв.).\` };
+      const shot = await maybeCaptureFrame(skipFrame, p.pressEnter ? 220 : 100);
+      return { ok: true, summary: \`Введён текст (\${text.length} симв.)\${p.pressEnter ? ' + Enter' : ''}.\`, ...(shot ? { frame: shot } : {}) };
+    }
+
+    case 'wait': {
+      const ms = Math.max(100, Math.min(15000, Math.round(Number(p.ms || 600))));
+      await new Promise((r) => setTimeout(r, ms));
+      const shot = await maybeCaptureFrame(skipFrame, 0);
+      return { ok: true, summary: \`Пауза \${ms} мс.\`, ...(shot ? { frame: shot } : {}) };
     }
 
     case 'fs_mkdir': {
@@ -467,11 +822,12 @@ async function executeCommand(cmd) {
       if (!perms.fileSystem) throw new Error('Не выдано разрешение --allow-files.');
       const target = resolveSafeWorkspacePath(String(p.path || ''));
       const content = fs.readFileSync(target, 'utf8').slice(0, 2000);
-      return { ok: true, summary: \`Прочитан файл (\${content.length} симв.)\` };
+      return { ok: true, summary: content || '(файл пуст)' };
     }
 
-    case 'fs_write': {
-      if (!perms.fileSystem) throw new Error('Не выдано разрешение --allow-files.');
+    case 'fs_write':
+    case 'project_fix': {
+      if (!perms.fileSystem && !perms.projectRepair) throw new Error('Не выдано разрешение --allow-files.');
       const target = resolveSafeWorkspacePath(String(p.path || ''));
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, String(p.content || ''), 'utf8');
@@ -491,8 +847,14 @@ async function executeCommand(cmd) {
       if (!perms.fileSystem) throw new Error('Не выдано разрешение --allow-files.');
       const target = resolveSafeWorkspacePath(String(p.path || ''));
       if (target === WORKSPACE_ROOT) throw new Error('Нельзя удалить корневую папку --workspace.');
-      fs.rmSync(target, { recursive: false, force: false });
-      return { ok: true, summary: \`Удалён файл: \${path.relative(WORKSPACE_ROOT, target)}\` };
+      fs.rmSync(target, { recursive: true, force: false });
+      return { ok: true, summary: \`Удалено: \${path.relative(WORKSPACE_ROOT, target)}\` };
+    }
+
+    case 'desktop_shell': {
+      if (!perms.shellAccess) throw new Error('Не выдано разрешение --allow-shell (перезапустите помощник с --all).');
+      const output = await runShellCommand(p.command || p.cmd);
+      return { ok: true, summary: output };
     }
 
     case 'project_diagnose': {
@@ -507,18 +869,43 @@ async function executeCommand(cmd) {
     }
 
     case 'manual_handoff':
-      return { ok: false, error: 'Требуется ручное действие разработчика (например, вход или CAPTCHA).' };
+      return { ok: false, error: 'Требуется ручное действие разработчика (например, вход, 2FA или CAPTCHA).' };
 
     default:
       return {
         ok: false,
-        error: \`Действие "\${cmd.actionType}" не поддерживается текущей версией локального агента или требует дополнительной настройки.\`,
+        error: \`Действие "\${cmd.actionType}" не поддерживается текущей версией локального агента.\`,
       };
   }
 }
 
+async function runStartupDiagnostics() {
+  const platform = getPlatform();
+  const screen = await getLogicalScreenSize(true);
+  console.log(\`[CODEX AGENT] Платформа: \${platform} · Логический экран: \${screen.width}×\${screen.height}\`);
+  if (perms.mouseKeyboard && platform === 'macos') {
+    try {
+      await runMacJxa('ObjC.import("ApplicationServices"); if (!$.AXIsProcessTrusted()) throw new Error("NO_AX");');
+      console.log('[CODEX AGENT] Доступ к мыши и клавиатуре (Accessibility): OK');
+    } catch {
+      console.warn('[CODEX AGENT] ВНИМАНИЕ: macOS не выдала разрешение «Универсальный доступ» этому терминалу! Откройте Системные настройки -> Конфиденциальность и безопасность -> Универсальный доступ и включите ваш Терминал / VS Code.');
+    }
+  }
+  if (perms.screenView) {
+    try {
+      const testShot = await captureScreenJpegBase64();
+      console.log(testShot ? '[CODEX AGENT] Захват экрана: OK' : '[CODEX AGENT] ВНИМАНИЕ: не удалось сжать снимок экрана.');
+    } catch (e) {
+      console.warn('[CODEX AGENT] ВНИМАНИЕ: захват экрана не работает:', e instanceof Error ? e.message : e);
+      if (platform === 'macos') {
+        console.warn('  -> Разрешите «Запись экрана» в Системных настройках для вашего Терминала.');
+      }
+    }
+  }
+}
+
 async function main() {
-  let serverUrl = String(args.server || '${safeOrigin}').replace(/\\/$/, '');
+  let serverUrl = String(args.server || (savedConfig && savedConfig.serverUrl) || '${safeOrigin}').replace(/\\/$/, '');
   let deviceToken = '';
 
   if (args.pair) {
@@ -528,33 +915,38 @@ async function main() {
       name: String(args.name || os.hostname()),
       platform: getPlatform(),
       osVersion: \`\${os.type()} \${os.release()}\`,
-      agentVersion: '1.0.0',
+      agentVersion: '2.0.0-desktop',
       workspaceHint: WORKSPACE_ROOT,
       capabilities: perms,
       permissionsGranted: grantedList,
     });
     deviceToken = paired.deviceToken;
-    fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(
-      CONFIG_FILE,
-      JSON.stringify({ serverUrl, deviceToken, deviceId: paired.device.id, name: paired.device.name }, null, 2),
-      { encoding: 'utf8', mode: 0o600 },
-    );
-    console.log(\`[CODEX AGENT] Успешно подключено как "\${paired.device.name}". Токен сохранён в \${CONFIG_FILE}\`);
-  } else if (fs.existsSync(CONFIG_FILE)) {
-    const saved = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-    serverUrl = String(args.server || saved.serverUrl).replace(/\\/$/, '');
-    deviceToken = saved.deviceToken;
-    console.log(\`[CODEX AGENT] Запуск с сохранённой сессией: \${saved.name}\`);
+    saveConfigFile({
+      serverUrl,
+      deviceToken,
+      deviceId: paired.device.id,
+      name: paired.device.name,
+      workspace: WORKSPACE_ROOT,
+      perms,
+    });
+    console.log(\`[CODEX AGENT] Успешно подключено как "\${paired.device.name}". Настройки сохранены в \${CONFIG_FILE}\`);
+  } else if (savedConfig && savedConfig.deviceToken) {
+    deviceToken = savedConfig.deviceToken;
+    if (hasExplicitPermFlag || args.workspace) {
+      saveConfigFile({ ...savedConfig, serverUrl, workspace: WORKSPACE_ROOT, perms });
+    }
+    console.log(\`[CODEX AGENT] Запуск с сохранённой сессией: \${savedConfig.name}\`);
   } else {
     console.error('Укажите --pair КОД_ПОДКЛЮЧЕНИЯ для первого запуска.');
     process.exit(1);
   }
 
   console.log(\`[CODEX AGENT] Рабочая папка: \${WORKSPACE_ROOT}\`);
-  console.log(\`[CODEX AGENT] Разрешения: \${grantedList.length ? grantedList.join(', ') : 'нет (только просмотр статуса)'}\`);
+  console.log(\`[CODEX AGENT] Разрешения: \${grantedList.length ? grantedList.join(', ') : 'НЕТ (запустите с --all для полного управления)'}\`);
+  await runStartupDiagnostics();
 
   let lastFrameAt = 0;
+  let idleFrameBusy = false;
   while (true) {
     try {
       const poll = await apiJson(
@@ -565,52 +957,62 @@ async function main() {
           permissionsGranted: grantedList,
           workspaceHint: WORKSPACE_ROOT,
           osVersion: \`\${os.type()} \${os.release()}\`,
-          agentVersion: '1.2.0',
-          waitMs: 12000,
+          agentVersion: '2.1.0-desktop',
+          waitMs: 18000,
         },
         deviceToken,
       );
 
-      if (perms.screenView && Date.now() - lastFrameAt > 3500) {
+      let activeCmd = poll.command || null;
+      if (activeCmd) {
+        // Execute chained/batched commands back-to-back with inline frames & zero extra /poll round-trips
+        while (activeCmd) {
+          console.log(\`[CODEX AGENT] Шаг: \${activeCmd.title} (\${activeCmd.actionType})\`);
+          let result;
+          try {
+            result = await executeCommand(activeCmd);
+            if (result.frame) lastFrameAt = Date.now();
+          } catch (err) {
+            result = { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+          // If a step failed and skipped its screenshot, grab a fresh frame inline so the AI self-corrects immediately
+          if (!result.ok && !result.frame && perms.screenView) {
+            result.frame = await captureScreenJpegBase64().catch(() => null);
+            if (result.frame) lastFrameAt = Date.now();
+          }
+          const reportRes = await apiJson(
+            serverUrl,
+            '/api/agent-bridge/result',
+            {
+              taskId: activeCmd.taskId,
+              stepId: activeCmd.stepId,
+              ok: Boolean(result.ok),
+              summary: result.summary,
+              error: result.error,
+              ...(result.frame ? { frame: result.frame } : {}),
+            },
+            deviceToken,
+          );
+          activeCmd = reportRes && reportRes.command ? reportRes.command : null;
+        }
+        continue;
+      }
+
+      if (perms.screenView && !idleFrameBusy && Date.now() - lastFrameAt > 2000) {
         lastFrameAt = Date.now();
+        idleFrameBusy = true;
         captureScreenJpegBase64()
           .then((shot) => {
             if (shot) return apiJson(serverUrl, '/api/agent-bridge/frame', shot, deviceToken);
           })
-          .catch(() => {});
-      }
-
-      if (poll.command) {
-        console.log(\`[CODEX AGENT] Шаг: \${poll.command.title} (\${poll.command.actionType})\`);
-        let result;
-        try {
-          result = await executeCommand(poll.command);
-          if (result.frame) {
-            await apiJson(serverUrl, '/api/agent-bridge/frame', result.frame, deviceToken).catch(() => {});
-          }
-        } catch (err) {
-          result = { ok: false, error: err instanceof Error ? err.message : String(err) };
-        }
-        await apiJson(
-          serverUrl,
-          '/api/agent-bridge/result',
-          {
-            taskId: poll.command.taskId,
-            stepId: poll.command.stepId,
-            ok: Boolean(result.ok),
-            summary: result.summary,
-            error: result.error,
-          },
-          deviceToken,
-        );
-        // Immediately loop to pick up the next step without idle delay
-        continue;
+          .catch(() => {})
+          .finally(() => { idleFrameBusy = false; });
       }
     } catch (err) {
       console.error('[CODEX AGENT] Ошибка связи:', err instanceof Error ? err.message : String(err));
-      await new Promise((r) => setTimeout(r, 2000));
+      await new Promise((r) => setTimeout(r, 1200));
     }
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 15));
   }
 }
 
