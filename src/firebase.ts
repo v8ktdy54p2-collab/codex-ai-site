@@ -42,11 +42,14 @@ import {
   normalizeThemeId,
 } from './constants/themes';
 import { normalizeVoiceName } from './constants/voices';
+import { sanitizeAiCharacterConfig } from './constants/aiCharacter';
 import type {
+  AiCharacterConfig,
   ChatSettings,
   Conversation,
   GeneratedFileFormat,
   GeneratedFileMetadata,
+  GeneratedImageMetadata,
   MemoryItem,
   Message,
   MessageSource,
@@ -272,6 +275,10 @@ function buildMessagePayload(
   if (cleanGenFiles.length > 0) {
     payload.generatedFiles = cleanGenFiles;
   }
+  const cleanGenImages = sanitizeGeneratedImagesForCloud(msg.generatedImages);
+  if (cleanGenImages.length > 0) {
+    payload.generatedImages = cleanGenImages;
+  }
   return payload;
 }
 
@@ -327,6 +334,69 @@ function sanitizeGeneratedFilesForCloud(raw?: unknown): GeneratedFileMetadata[] 
       hasImages: Boolean(obj.hasImages),
     });
     if (cleaned.length >= 5) break;
+  }
+  return cleaned;
+}
+
+const VALID_GENERATED_IMAGE_MIMES = new Set<GeneratedImageMetadata['mimeType']>([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+
+function sanitizeGeneratedImagesForCloud(raw?: unknown): GeneratedImageMetadata[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: GeneratedImageMetadata[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 80) : '';
+    const mimeType =
+      typeof obj.mimeType === 'string'
+        ? (obj.mimeType.trim() as GeneratedImageMetadata['mimeType'])
+        : null;
+    if (
+      !id ||
+      !/^gi_[a-zA-Z0-9_-]{8,64}$/.test(id) ||
+      !mimeType ||
+      !VALID_GENERATED_IMAGE_MIMES.has(mimeType)
+    ) {
+      continue;
+    }
+    const filename =
+      (typeof obj.filename === 'string' ? obj.filename.trim() : 'codex-image.png').slice(0, 140) ||
+      'codex-image.png';
+    const size = Math.max(0, Math.min(20971520, Math.round(Number(obj.size) || 0)));
+    const width = Math.max(64, Math.min(8192, Math.round(Number(obj.width) || 1024)));
+    const height = Math.max(64, Math.min(8192, Math.round(Number(obj.height) || 1024)));
+    const prompt = (typeof obj.prompt === 'string' ? obj.prompt.trim() : '').slice(0, 1200);
+    const summary =
+      (typeof obj.summary === 'string' ? obj.summary.trim() : 'Сгенерированное изображение').slice(
+        0,
+        220,
+      ) || 'Сгенерированное изображение';
+    const model =
+      (typeof obj.model === 'string' ? obj.model.trim() : '@cf/black-forest-labs/flux-1-schnell').slice(
+        0,
+        100,
+      ) || '@cf/black-forest-labs/flux-1-schnell';
+    const downloadToken = (
+      typeof obj.downloadToken === 'string' ? obj.downloadToken.trim() : ''
+    ).slice(0, 128);
+    cleaned.push({
+      id,
+      filename,
+      mimeType,
+      size,
+      width,
+      height,
+      prompt,
+      summary,
+      model,
+      downloadToken,
+      isEdit: Boolean(obj.isEdit),
+    });
+    if (cleaned.length >= 4) break;
   }
   return cleaned;
 }
@@ -391,6 +461,7 @@ export function subscribeConversationMessages(
           : [];
         const sources = sanitizeSourcesForCloud(d.sources);
         const generatedFiles = sanitizeGeneratedFilesForCloud(d.generatedFiles);
+        const generatedImages = sanitizeGeneratedImagesForCloud(d.generatedImages);
         return {
           id: typeof d.id === 'string' ? d.id : docSnap.id,
           role: d.role === 'assistant' ? 'assistant' : 'user',
@@ -400,6 +471,7 @@ export function subscribeConversationMessages(
           model: typeof d.model === 'string' ? d.model : undefined,
           sources: sources.length > 0 ? sources : undefined,
           generatedFiles: generatedFiles.length > 0 ? generatedFiles : undefined,
+          generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
           attachments:
             names.length > 0
               ? names.map((name, idx) => ({
@@ -472,6 +544,7 @@ export function subscribeUserSettings(
             typeof d.voiceOutputEnabled === 'boolean' ? d.voiceOutputEnabled : true,
           privacyAccepted: d.privacyAccepted === true ? true : undefined,
           cookieAccepted: d.cookieAccepted === true ? true : undefined,
+          aiCharacter: d.aiCharacter ? sanitizeAiCharacterConfig(d.aiCharacter) : undefined,
         },
         activeConversationId:
           typeof d.activeConversationId === 'string' ? d.activeConversationId : '',
@@ -584,6 +657,10 @@ export async function saveAssistantMessageInCloud(
       const cleanGenFiles = sanitizeGeneratedFilesForCloud(msg.generatedFiles);
       if (cleanGenFiles.length > 0) {
         updatePayload.generatedFiles = cleanGenFiles;
+      }
+      const cleanGenImages = sanitizeGeneratedImagesForCloud(msg.generatedImages);
+      if (cleanGenImages.length > 0) {
+        updatePayload.generatedImages = cleanGenImages;
       }
       await updateDoc(msgRef, updatePayload);
     } else {
@@ -732,6 +809,7 @@ export async function saveUserSettingsInCloud(
     voiceOutputEnabled?: boolean;
     privacyAccepted?: boolean;
     cookieAccepted?: boolean;
+    aiCharacter?: AiCharacterConfig;
     activeConversationId?: string;
   },
 ): Promise<void> {
@@ -763,6 +841,9 @@ export async function saveUserSettingsInCloud(
       }
       if (typeof updates.cookieAccepted === 'boolean') {
         payload.cookieAccepted = updates.cookieAccepted;
+      }
+      if (updates.aiCharacter !== undefined) {
+        payload.aiCharacter = sanitizeAiCharacterConfig(updates.aiCharacter);
       }
       await setDoc(ref, payload);
       return;
@@ -804,6 +885,9 @@ export async function saveUserSettingsInCloud(
     if (updates.cookieAccepted !== undefined) {
       patch.cookieAccepted = Boolean(updates.cookieAccepted);
     }
+    if (updates.aiCharacter !== undefined) {
+      patch.aiCharacter = sanitizeAiCharacterConfig(updates.aiCharacter);
+    }
     if (updates.activeConversationId !== undefined) {
       patch.activeConversationId = updates.activeConversationId
         ? sanitizeFirestoreId(updates.activeConversationId)
@@ -831,7 +915,14 @@ export async function syncLocalConversationsToCloud(
       const safeConvId = sanitizeFirestoreId(conv.id);
       if (existingIds.has(safeConvId)) continue;
       const validMessages = conv.messages.filter(
-        (m) => !(m.role === 'assistant' && !m.error && !(m.content || '').trim()),
+        (m) =>
+          !(
+            m.role === 'assistant' &&
+            !m.error &&
+            !(m.content || '').trim() &&
+            !(m.generatedFiles && m.generatedFiles.length > 0) &&
+            !(m.generatedImages && m.generatedImages.length > 0)
+          ),
       );
       if (validMessages.length === 0) continue;
 
@@ -879,6 +970,8 @@ export async function fetchConversationMessagesInCloud(
         ? (d.attachmentNames as unknown[]).filter((n): n is string => typeof n === 'string')
         : [];
       const sources = sanitizeSourcesForCloud(d.sources);
+      const generatedFiles = sanitizeGeneratedFilesForCloud(d.generatedFiles);
+      const generatedImages = sanitizeGeneratedImagesForCloud(d.generatedImages);
       return {
         id: typeof d.id === 'string' ? d.id : docSnap.id,
         role: d.role === 'assistant' ? 'assistant' : 'user',
@@ -887,6 +980,8 @@ export async function fetchConversationMessagesInCloud(
         error: Boolean(d.error),
         model: typeof d.model === 'string' ? d.model : undefined,
         sources: sources.length > 0 ? sources : undefined,
+        generatedFiles: generatedFiles.length > 0 ? generatedFiles : undefined,
+        generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
         attachments:
           names.length > 0
             ? names.map((name, idx) => ({

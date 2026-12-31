@@ -52,6 +52,7 @@ import {
   ORIGINAL_STANDARD_CHARACTER,
   getCharacterProfileLabel,
   isMatchingStandardTraits,
+  sanitizeAiCharacterConfig,
 } from '../constants/aiCharacter';
 import {
   speakSingleText,
@@ -65,8 +66,6 @@ const CodexAgentPanel = lazy(() =>
 import { getOrCreateVisitorId, getTabSessionId } from '../utils/localPersistence';
 import {
   auth,
-  loadDeveloperCloudCharacterConfig,
-  saveDeveloperCloudCharacterConfig,
   syncDeveloperCloudUsageStats,
   touchUserAccountPresence,
 } from '../firebase';
@@ -172,12 +171,23 @@ export function SettingsModal({
   );
   const [previewPlayingId, setPreviewPlayingId] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [personalCharacter, setPersonalCharacter] = useState<AiCharacterConfig>(() =>
+    sanitizeAiCharacterConfig(settings.aiCharacter),
+  );
+  const [personalCharacterDirty, setPersonalCharacterDirty] = useState(false);
+  const [personalCharExpanded, setPersonalCharExpanded] = useState(false);
+  const [personalPreviewPrompt, setPersonalPreviewPrompt] = useState(
+    'Объясни, почему небо голубое, и предложи одну интересную идею.',
+  );
+  const [personalPreviewLoading, setPersonalPreviewLoading] = useState(false);
+  const [personalPreviewReply, setPersonalPreviewReply] = useState<string | null>(null);
+  const [personalPreviewError, setPersonalPreviewError] = useState<string | null>(null);
   const [newMemoryText, setNewMemoryText] = useState('');
   const [confirmClearMemories, setConfirmClearMemories] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [checking, setChecking] = useState(false);
 
-  const [devView, setDevView] = useState<'overview' | 'servers' | 'users' | 'character' | 'agent'>('overview');
+  const [devView, setDevView] = useState<'overview' | 'servers' | 'users' | 'agent'>('overview');
   const [serverStatus, setServerStatus] = useState<AdminServerStatus | null>(null);
   const [serverLoading, setServerLoading] = useState(false);
   const [serverActionBusy, setServerActionBusy] = useState<'start' | 'stop' | 'reload' | null>(null);
@@ -191,23 +201,6 @@ export function SettingsModal({
   const [usersLoading, setUsersLoading] = useState(false);
   const [usersError, setUsersError] = useState<string | null>(null);
   const [usersLastUpdatedAt, setUsersLastUpdatedAt] = useState<number | null>(null);
-
-  const [savedCharacter, setSavedCharacter] = useState<AiCharacterConfig>(ORIGINAL_STANDARD_CHARACTER);
-  const [draftCharacter, setDraftCharacter] = useState<AiCharacterConfig>(ORIGINAL_STANDARD_CHARACTER);
-  const [characterLoading, setCharacterLoading] = useState(false);
-  const [characterSaving, setCharacterSaving] = useState(false);
-  const [characterResetting, setCharacterResetting] = useState(false);
-  const [confirmCharacterReset, setConfirmCharacterReset] = useState(false);
-  const [characterFeedback, setCharacterFeedback] = useState<{
-    type: 'success' | 'error';
-    text: string;
-  } | null>(null);
-  const [previewPrompt, setPreviewPrompt] = useState(
-    'Объясни, почему небо голубое, и предложи одну интересную идею.',
-  );
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewReply, setPreviewReply] = useState<string | null>(null);
-  const [previewReplyError, setPreviewReplyError] = useState<string | null>(null);
 
   const loadUsersAnalytics = useCallback(
     async (silent = false) => {
@@ -432,6 +425,10 @@ export function SettingsModal({
       setVoiceName(normalizeVoiceName(settings.voiceName));
       setVoiceInputEnabled(settings.voiceInputEnabled !== false);
       setVoiceOutputEnabled(settings.voiceOutputEnabled !== false);
+      setPersonalCharacter(sanitizeAiCharacterConfig(settings.aiCharacter));
+      setPersonalCharacterDirty(false);
+      setPersonalPreviewReply(null);
+      setPersonalPreviewError(null);
       setPreviewError(null);
       setNewMemoryText('');
       setConfirmClearMemories(false);
@@ -439,9 +436,6 @@ export function SettingsModal({
       setConfirmServerAction(null);
       setServerFeedback(null);
       setUsersError(null);
-      setConfirmCharacterReset(false);
-      setCharacterFeedback(null);
-      setPreviewReplyError(null);
       if (!isDeveloper) {
         setDevView('overview');
       }
@@ -458,79 +452,15 @@ export function SettingsModal({
     settings.voiceName,
     settings.voiceInputEnabled,
     settings.voiceOutputEnabled,
+    settings.aiCharacter,
   ]);
 
-  const loadCharacterConfig = useCallback(async () => {
-    if (!isDeveloper) return;
-    setCharacterLoading(true);
-    try {
-      const token = await getAuthToken();
-      if (!token) {
-        setCharacterFeedback({
-          type: 'error',
-          text: 'Не удалось подтвердить сессию Google. Выполните повторный вход.',
-        });
-        return;
-      }
-
-      const res = await fetch('/api/admin/character', {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: 'no-store',
-      });
-      const data = (await res.json()) as {
-        character?: AiCharacterConfig;
-        error?: string;
-      };
-      if (!res.ok || !data.character) {
-        setCharacterFeedback({
-          type: 'error',
-          text: data.error || 'Не удалось загрузить настройки характера ИИ.',
-        });
-        return;
-      }
-
-      let resolved = data.character;
-      // Если сервер стартовал с заводским профилем, а в Firestore сохранена настройка разработчика — восстанавливаем её
-      try {
-        const cloud = await loadDeveloperCloudCharacterConfig();
-        if (cloud && resolved.isDefault && resolved.updatedAt === 0 && cloud.updatedAt > 0) {
-          const syncRes = await fetch('/api/admin/character', {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify(cloud),
-          });
-          if (syncRes.ok) {
-            const syncData = (await syncRes.json()) as { character?: AiCharacterConfig };
-            if (syncData.character) {
-              resolved = syncData.character;
-            }
-          }
-        }
-      } catch {
-        // ignore transient cloud sync failure
-      }
-
-      setSavedCharacter(resolved);
-      setDraftCharacter(resolved);
-    } catch {
-      setCharacterFeedback({
-        type: 'error',
-        text: 'Ошибка соединения при загрузке настроек характера ИИ.',
-      });
-    } finally {
-      setCharacterLoading(false);
-    }
-  }, [isDeveloper, getAuthToken]);
-
-  const handleSelectCharacterPreset = (
+  const handleSelectPersonalPreset = (
     preset: (typeof CHARACTER_PRESETS)[number],
   ) => {
-    setCharacterFeedback(null);
-    setConfirmCharacterReset(false);
-    setDraftCharacter((prev) => ({
+    setPersonalCharacterDirty(true);
+    setPersonalPreviewError(null);
+    setPersonalCharacter((prev) => ({
       ...prev,
       isDefault: false,
       profileId: preset.id,
@@ -538,10 +468,10 @@ export function SettingsModal({
     }));
   };
 
-  const handleChangeCharacterTrait = (key: keyof AiCharacterTraits, value: number) => {
-    setCharacterFeedback(null);
-    setConfirmCharacterReset(false);
-    setDraftCharacter((prev) => {
+  const handleChangePersonalTrait = (key: keyof AiCharacterTraits, value: number) => {
+    setPersonalCharacterDirty(true);
+    setPersonalPreviewError(null);
+    setPersonalCharacter((prev) => {
       const nextTraits = { ...prev.traits, [key]: value };
       const matchedPreset = CHARACTER_PRESETS.find(
         (p) =>
@@ -563,10 +493,10 @@ export function SettingsModal({
     });
   };
 
-  const handleChangeCustomCharacterText = (text: string) => {
-    setCharacterFeedback(null);
-    setConfirmCharacterReset(false);
-    setDraftCharacter((prev) => {
+  const handleChangePersonalCustomText = (text: string) => {
+    setPersonalCharacterDirty(true);
+    setPersonalPreviewError(null);
+    setPersonalCharacter((prev) => {
       const trimmed = text.trim();
       const isStd = !trimmed && isMatchingStandardTraits(prev.traits);
       return {
@@ -583,147 +513,31 @@ export function SettingsModal({
     });
   };
 
-  const handleSaveCharacter = async () => {
-    if (!isDeveloper) return;
-    setCharacterSaving(true);
-    setCharacterFeedback(null);
-    setConfirmCharacterReset(false);
-    try {
-      const token = await getAuthToken();
-      if (!token) {
-        setCharacterFeedback({
-          type: 'error',
-          text: 'Сессия не подтверждена. Войдите через Google-аккаунт разработчика.',
-        });
-        return;
-      }
-      const res = await fetch('/api/admin/character', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(draftCharacter),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        character?: AiCharacterConfig;
-        error?: string;
-      };
-      if (!res.ok || !data.character) {
-        setCharacterFeedback({
-          type: 'error',
-          text: data.error || 'Не удалось сохранить характер ИИ.',
-        });
-        return;
-      }
-
-      setSavedCharacter(data.character);
-      setDraftCharacter(data.character);
-
-      try {
-        await saveDeveloperCloudCharacterConfig(data.character);
-      } catch {
-        // Сервер уже применил изменения; облачное резервирование не блокирует работу
-      }
-
-      setCharacterFeedback({
-        type: 'success',
-        text: 'Характер ИИ сохранён и применяется ко всем новым ответам. Уже отправленные сообщения не изменены.',
-      });
-    } catch {
-      setCharacterFeedback({
-        type: 'error',
-        text: 'Ошибка соединения при сохранении характера ИИ.',
-      });
-    } finally {
-      setCharacterSaving(false);
-    }
+  const handleResetPersonalCharacter = () => {
+    setPersonalCharacterDirty(true);
+    setPersonalPreviewReply(null);
+    setPersonalPreviewError(null);
+    setPersonalCharacter({
+      ...ORIGINAL_STANDARD_CHARACTER,
+      traits: { ...ORIGINAL_STANDARD_CHARACTER.traits },
+    });
   };
 
-  const handleResetCharacter = async () => {
-    if (!isDeveloper) return;
-    setCharacterResetting(true);
-    setCharacterFeedback(null);
-    setConfirmCharacterReset(false);
-    try {
-      const token = await getAuthToken();
-      if (!token) {
-        setCharacterFeedback({
-          type: 'error',
-          text: 'Сессия не подтверждена. Выполните повторный вход.',
-        });
-        return;
-      }
-      const res = await fetch('/api/admin/character/reset', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        character?: AiCharacterConfig;
-        error?: string;
-      };
-      if (!res.ok || !data.character) {
-        setCharacterFeedback({
-          type: 'error',
-          text:
-            data.error ||
-            'Не удалось восстановить исходный стандартный профиль. Текущие настройки оставлены без подмены.',
-        });
-        return;
-      }
-
-      setSavedCharacter(data.character);
-      setDraftCharacter(data.character);
-      setPreviewReply(null);
-
-      try {
-        await saveDeveloperCloudCharacterConfig(data.character);
-      } catch {
-        // ignore transient cloud error
-      }
-
-      setCharacterFeedback({
-        type: 'success',
-        text: 'Восстановлен исходный стандартный характер Codex AI (как до включения настройки характера). История чатов, память и настройки голоса не затронуты.',
-      });
-    } catch {
-      setCharacterFeedback({
-        type: 'error',
-        text: 'Ошибка при восстановлении стандартного профиля. Подмена другим профилем не выполнена.',
-      });
-    } finally {
-      setCharacterResetting(false);
-    }
-  };
-
-  const handlePreviewCharacter = async () => {
-    if (!isDeveloper) return;
-    const cleanPrompt = previewPrompt.trim();
+  const handlePreviewPersonalCharacter = async () => {
+    const cleanPrompt = personalPreviewPrompt.trim();
     if (!cleanPrompt) {
-      setPreviewReplyError('Введите тестовый запрос для предварительного просмотра.');
+      setPersonalPreviewError('Введите тестовый запрос для предварительного просмотра.');
       return;
     }
-    setPreviewLoading(true);
-    setPreviewReplyError(null);
+    setPersonalPreviewLoading(true);
+    setPersonalPreviewError(null);
     try {
-      const token = await getAuthToken();
-      if (!token) {
-        setPreviewReplyError('Сессия не подтверждена. Выполните повторный вход.');
-        return;
-      }
-      const res = await fetch('/api/admin/character/preview', {
+      const res = await fetch('/api/character/preview', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: cleanPrompt,
-          character: draftCharacter,
+          character: sanitizeAiCharacterConfig(personalCharacter),
         }),
       });
       const data = (await res.json()) as {
@@ -732,14 +546,14 @@ export function SettingsModal({
         error?: string;
       };
       if (!res.ok || !data.reply) {
-        setPreviewReplyError(data.error || 'Не удалось выполнить предварительный просмотр.');
+        setPersonalPreviewError(data.error || 'Не удалось выполнить предварительный просмотр.');
         return;
       }
-      setPreviewReply(data.reply);
+      setPersonalPreviewReply(data.reply);
     } catch {
-      setPreviewReplyError('Ошибка соединения при проверке характера.');
+      setPersonalPreviewError('Ошибка соединения при проверке характера.');
     } finally {
-      setPreviewLoading(false);
+      setPersonalPreviewLoading(false);
     }
   };
 
@@ -748,17 +562,6 @@ export function SettingsModal({
       void loadServerStatus();
     }
   }, [isOpen, isDeveloper, activeTab, devView, loadServerStatus]);
-
-  useEffect(() => {
-    if (
-      isOpen &&
-      isDeveloper &&
-      activeTab === 'developer' &&
-      (devView === 'overview' || devView === 'character')
-    ) {
-      void loadCharacterConfig();
-    }
-  }, [isOpen, isDeveloper, activeTab, devView, loadCharacterConfig]);
 
   useEffect(() => {
     if (!isOpen || !isDeveloper || activeTab !== 'developer') return;
@@ -854,6 +657,16 @@ export function SettingsModal({
       voiceName,
       voiceInputEnabled,
       voiceOutputEnabled,
+      ...(personalCharacterDirty
+        ? {
+            aiCharacter: sanitizeAiCharacterConfig({
+              ...personalCharacter,
+              updatedAt: Date.now(),
+            }),
+          }
+        : settings.aiCharacter
+          ? { aiCharacter: sanitizeAiCharacterConfig(settings.aiCharacter) }
+          : {}),
     };
     applyInterfaceAppearance(interfaceTheme, accentColor, chatFontSize);
     onSaveSettings(nextSettings);
@@ -1105,6 +918,216 @@ export function SettingsModal({
                 <p className="text-xs text-[var(--cx-text-dim)]">
                   «Быстро» даёт минимальную задержку, «Максимум» — более глубокий анализ сложных задач и документов.
                 </p>
+              </div>
+
+              {/* Личный характер ИИ */}
+              <div className="rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-bg)] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setPersonalCharExpanded((prev) => !prev)}
+                  className="flex w-full items-center justify-between gap-3 p-3.5 text-left transition-colors hover:bg-[var(--cx-hover)]"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-active)] text-[var(--cx-accent-text)]">
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium text-[var(--cx-text)]">
+                          Характер ИИ
+                        </span>
+                        <span className="rounded-md border border-[var(--cx-accent-border)] bg-[var(--cx-active)] px-2 py-0.5 text-[11px] font-medium text-[var(--cx-accent-text)]">
+                          {getCharacterProfileLabel(
+                            personalCharacter.profileId,
+                            personalCharacter.isDefault,
+                          )}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--cx-text-muted)]">
+                        Личная настройка — действует только для вас и не влияет на других пользователей.
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight
+                    className={`h-4 w-4 shrink-0 text-[var(--cx-text-dim)] transition-transform ${
+                      personalCharExpanded ? 'rotate-90 text-[var(--cx-accent-text)]' : ''
+                    }`}
+                  />
+                </button>
+
+                {personalCharExpanded && (
+                  <div className="space-y-4 border-t border-[var(--cx-border)] p-4">
+                    {/* Готовые характеры */}
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-[var(--cx-text)]">
+                          Готовые характеры
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleResetPersonalCharacter}
+                          className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-[var(--cx-border-strong)] px-2.5 text-[11px] font-medium text-[var(--cx-text-muted)] transition-colors hover:bg-[var(--cx-hover)] hover:text-[var(--cx-text)]"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Сбросить до стандартного</span>
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {CHARACTER_PRESETS.map((preset) => {
+                          const isSelected =
+                            !personalCharacter.isDefault &&
+                            personalCharacter.profileId === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => handleSelectPersonalPreset(preset)}
+                              className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-colors ${
+                                isSelected
+                                  ? 'border-[var(--cx-accent-border)] bg-[var(--cx-active)]'
+                                  : 'border-[var(--cx-border)] bg-[var(--cx-surface)] hover:border-[var(--cx-border-strong)]'
+                              }`}
+                            >
+                              <div className="flex w-full items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-[var(--cx-text)]">
+                                  {preset.name}
+                                </span>
+                                {isSelected && (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-[var(--cx-accent-text)]" />
+                                )}
+                              </div>
+                              <span className="mt-0.5 text-[11px] leading-snug text-[var(--cx-text-muted)]">
+                                {preset.description}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Ползунки параметров */}
+                    <div className="space-y-3 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-surface)] p-3.5">
+                      <div className="text-xs font-medium text-[var(--cx-text)]">
+                        Настройка параметров характера
+                      </div>
+                      <div className="space-y-3">
+                        {CHARACTER_SLIDER_DEFS.map((slider) => {
+                          const value = personalCharacter.traits[slider.key];
+                          return (
+                            <div key={slider.key} className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <div>
+                                  <label
+                                    htmlFor={`personal-char-slider-${slider.key}`}
+                                    className="text-xs font-medium text-[var(--cx-text)]"
+                                  >
+                                    {slider.label}
+                                  </label>
+                                  <div className="text-[11px] text-[var(--cx-text-muted)]">
+                                    {slider.description}
+                                  </div>
+                                </div>
+                                <span className="rounded-lg border border-[var(--cx-border-strong)] bg-[var(--cx-bg)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--cx-accent-text)] tabular-nums">
+                                  {value}
+                                </span>
+                              </div>
+                              <input
+                                id={`personal-char-slider-${slider.key}`}
+                                type="range"
+                                min={0}
+                                max={100}
+                                step={1}
+                                value={value}
+                                onChange={(e) =>
+                                  handleChangePersonalTrait(slider.key, Number(e.target.value))
+                                }
+                                className="w-full cursor-pointer accent-[var(--cx-accent)]"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Поле "Свой характер" */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="personal-ai-character-input"
+                          className="text-xs font-medium text-[var(--cx-text)]"
+                        >
+                          Свой характер
+                        </label>
+                        <span className="font-mono text-[11px] text-[var(--cx-text-dim)] tabular-nums">
+                          {personalCharacter.customInstruction.length}/2000
+                        </span>
+                      </div>
+                      <textarea
+                        id="personal-ai-character-input"
+                        rows={3}
+                        maxLength={2000}
+                        value={personalCharacter.customInstruction}
+                        onChange={(e) => handleChangePersonalCustomText(e.target.value)}
+                        placeholder="Например: «Общайся дружелюбно, используй лёгкий юмор и объясняй сложные вещи простыми словами»."
+                        className="w-full rounded-xl border border-[var(--cx-border)] bg-[var(--cx-surface)] px-3.5 py-2.5 text-base md:text-xs text-[var(--cx-text)] placeholder:text-[var(--cx-text-dim)] focus:border-[var(--cx-accent-border)] focus:outline-none"
+                      />
+                    </div>
+
+                    {/* Предварительный просмотр */}
+                    <div className="space-y-2.5 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-surface)] p-3.5">
+                      <div className="flex items-center gap-2">
+                        <Eye className="h-3.5 w-3.5 text-[var(--cx-accent-text)]" />
+                        <span className="text-xs font-medium text-[var(--cx-text)]">
+                          Предварительный просмотр
+                        </span>
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={personalPreviewPrompt}
+                          maxLength={1000}
+                          onChange={(e) => setPersonalPreviewPrompt(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handlePreviewPersonalCharacter();
+                            }
+                          }}
+                          placeholder="Введите тестовый запрос..."
+                          className="min-w-0 flex-1 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-bg)] px-3 py-2 text-base md:text-xs text-[var(--cx-text)] placeholder:text-[var(--cx-text-dim)] focus:border-[var(--cx-accent-border)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={personalPreviewLoading || !personalPreviewPrompt.trim()}
+                          onClick={() => void handlePreviewPersonalCharacter()}
+                          className="inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-active)] px-3.5 text-xs font-medium text-[var(--cx-accent-text)] transition-colors hover:bg-[var(--cx-accent-soft-hover)] disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          <span>{personalPreviewLoading ? 'Проверка...' : 'Проверить'}</span>
+                        </button>
+                      </div>
+                      {personalPreviewError && (
+                        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                          {personalPreviewError}
+                        </div>
+                      )}
+                      {personalPreviewReply && (
+                        <div className="rounded-xl border border-[var(--cx-border)] bg-[var(--cx-bg)] p-3 space-y-1">
+                          <div className="text-[11px] font-medium text-[var(--cx-accent-text)]">
+                            Тестовый ответ ({getCharacterProfileLabel(personalCharacter.profileId, personalCharacter.isDefault)}):
+                          </div>
+                          <div className="text-xs leading-relaxed text-[var(--cx-text-body)] whitespace-pre-wrap">
+                            {personalPreviewReply}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <p className="text-[11px] text-[var(--cx-text-dim)]">
+                      Нажмите «Сохранить» внизу окна, чтобы применить характер к вашим текстовым и голосовым чатам.
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Голос и аудио */}
@@ -1694,36 +1717,6 @@ export function SettingsModal({
                   <button
                     type="button"
                     onClick={() => {
-                      setCharacterFeedback(null);
-                      setConfirmCharacterReset(false);
-                      setPreviewReplyError(null);
-                      setDevView('character');
-                    }}
-                    className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-bg)] p-4 text-left transition-all hover:border-[var(--cx-accent-border)] hover:bg-[var(--cx-hover)]"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] text-[var(--cx-accent-text)]">
-                        <Sparkles className="h-5 w-5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-medium text-[var(--cx-text)]">
-                            Характер ИИ
-                          </span>
-                          <span className="inline-flex items-center rounded-lg border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--cx-accent-text)]">
-                            {getCharacterProfileLabel(savedCharacter.profileId, savedCharacter.isDefault)}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 text-xs text-[var(--cx-text-muted)]">
-                          Настройка манеры общения, готовых профилей и собственного характера Codex AI
-                        </div>
-                      </div>
-                    </div>
-                    <ChevronRight className="h-4.5 w-4.5 shrink-0 text-[var(--cx-text-muted)]" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
                       setDevView('agent');
                     }}
                     className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[var(--cx-accent-border)] bg-[var(--cx-bg)] p-4 text-left transition-all hover:bg-[var(--cx-accent-soft)]"
@@ -1762,268 +1755,6 @@ export function SettingsModal({
                     onBack={() => setDevView('overview')}
                   />
                 </Suspense>
-              ) : devView === 'character' ? (
-                <>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmCharacterReset(false);
-                        setDevView('overview');
-                      }}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-bg)] px-3 text-xs font-medium text-[var(--cx-text-body)] hover:bg-[var(--cx-hover)]"
-                    >
-                      <ArrowLeft className="h-3.5 w-3.5" />
-                      <span>Назад</span>
-                    </button>
-
-                    <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--cx-accent-text)]">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>
-                        Активный профиль:{' '}
-                        {getCharacterProfileLabel(savedCharacter.profileId, savedCharacter.isDefault)}
-                      </span>
-                    </div>
-                  </div>
-
-                  {characterFeedback && (
-                    <div
-                      role="status"
-                      className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
-                        characterFeedback.type === 'success'
-                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                          : 'border-rose-500/35 bg-rose-500/10 text-rose-300'
-                      }`}
-                    >
-                      {characterFeedback.text}
-                    </div>
-                  )}
-
-                  {/* Готовые характеры */}
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-[var(--cx-text)]">
-                        Готовые характеры
-                      </span>
-                      <span className="text-[11px] text-[var(--cx-text-muted)]">
-                        Выбрано в редакторе:{' '}
-                        <strong className="text-[var(--cx-accent-text)]">
-                          {getCharacterProfileLabel(draftCharacter.profileId, draftCharacter.isDefault)}
-                        </strong>
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {CHARACTER_PRESETS.map((preset) => {
-                        const isSelected =
-                          !draftCharacter.isDefault && draftCharacter.profileId === preset.id;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            disabled={characterLoading}
-                            onClick={() => handleSelectCharacterPreset(preset)}
-                            className={`flex flex-col items-start rounded-xl border px-3 py-2.5 text-left transition-colors ${
-                              isSelected
-                                ? 'border-[var(--cx-accent-border)] bg-[var(--cx-active)]'
-                                : 'border-[var(--cx-border)] bg-[var(--cx-bg)] hover:border-[var(--cx-border-strong)]'
-                            }`}
-                          >
-                            <div className="flex w-full items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-[var(--cx-text)]">
-                                {preset.name}
-                              </span>
-                              {isSelected && (
-                                <Check className="h-3.5 w-3.5 shrink-0 text-[var(--cx-accent-text)]" />
-                              )}
-                            </div>
-                            <span className="mt-0.5 text-[11px] leading-snug text-[var(--cx-text-muted)]">
-                              {preset.description}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Ползунки параметров характера (0-100) */}
-                  <div className="space-y-3 rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-bg)] p-4">
-                    <div className="text-sm font-medium text-[var(--cx-text)]">
-                      Настройка параметров характера
-                    </div>
-                    <div className="space-y-3.5">
-                      {CHARACTER_SLIDER_DEFS.map((slider) => {
-                        const value = draftCharacter.traits[slider.key];
-                        return (
-                          <div key={slider.key} className="space-y-1.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <div>
-                                <label
-                                  htmlFor={`char-slider-${slider.key}`}
-                                  className="text-xs font-medium text-[var(--cx-text)]"
-                                >
-                                  {slider.label}
-                                </label>
-                                <div className="text-[11px] text-[var(--cx-text-muted)]">
-                                  {slider.description}
-                                </div>
-                              </div>
-                              <span className="rounded-lg border border-[var(--cx-border-strong)] bg-[var(--cx-surface)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--cx-accent-text)] tabular-nums">
-                                {value}
-                              </span>
-                            </div>
-                            <input
-                              id={`char-slider-${slider.key}`}
-                              type="range"
-                              min={0}
-                              max={100}
-                              step={1}
-                              value={value}
-                              disabled={characterLoading}
-                              onChange={(e) =>
-                                handleChangeCharacterTrait(slider.key, Number(e.target.value))
-                              }
-                              className="w-full cursor-pointer accent-[var(--cx-accent)]"
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Поле "Свой характер" */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="custom-ai-character-input"
-                        className="text-sm font-medium text-[var(--cx-text)]"
-                      >
-                        Свой характер
-                      </label>
-                      <span className="font-mono text-[11px] text-[var(--cx-text-dim)] tabular-nums">
-                        {draftCharacter.customInstruction.length}/2000
-                      </span>
-                    </div>
-                    <textarea
-                      id="custom-ai-character-input"
-                      rows={3}
-                      maxLength={2000}
-                      disabled={characterLoading}
-                      value={draftCharacter.customInstruction}
-                      onChange={(e) => handleChangeCustomCharacterText(e.target.value)}
-                      placeholder="Например: «Общайся дружелюбно, используй лёгкий юмор и объясняй сложные вещи простыми словами»."
-                      className="w-full rounded-xl border border-[var(--cx-border)] bg-[var(--cx-bg)] px-3.5 py-2.5 text-base md:text-sm text-[var(--cx-text)] placeholder:text-[var(--cx-text-dim)] focus:border-[var(--cx-accent-border)] focus:outline-none"
-                    />
-                  </div>
-
-                  {/* Кнопки сохранения и сброса */}
-                  {confirmCharacterReset && (
-                    <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 space-y-3">
-                      <div className="flex items-start gap-2.5">
-                        <AlertTriangle className="h-4.5 w-4.5 shrink-0 text-amber-500 mt-0.5" />
-                        <div className="text-xs leading-relaxed text-[var(--cx-text)]">
-                          Сбросить характер Codex AI до исходного стандартного профиля? Будут полностью восстановлены изначальные настройки поведения ИИ без удаления истории чатов, памяти, голоса и пользовательских настроек.
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setConfirmCharacterReset(false)}
-                          className="min-h-[36px] rounded-lg border border-[var(--cx-border-strong)] px-3 text-xs font-medium text-[var(--cx-text-body)] hover:bg-[var(--cx-hover)]"
-                        >
-                          Отмена
-                        </button>
-                        <button
-                          type="button"
-                          disabled={characterResetting}
-                          onClick={() => void handleResetCharacter()}
-                          className="min-h-[36px] rounded-lg bg-amber-600 px-3.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
-                        >
-                          {characterResetting ? 'Восстановление...' : 'Подтвердить сброс'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      disabled={characterLoading || characterSaving || characterResetting}
-                      onClick={() => void handleSaveCharacter()}
-                      className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl [background-image:linear-gradient(to_right,var(--cx-accent),var(--cx-accent-2))] px-4 text-xs font-semibold text-[var(--cx-on-accent)] shadow-md [box-shadow:0_4px_14px_var(--cx-accent-glow)] transition-all hover:brightness-110 disabled:opacity-50 whitespace-nowrap"
-                    >
-                      <Check className="h-4 w-4 shrink-0" />
-                      <span>{characterSaving ? 'Сохранение...' : 'Сохранить характер'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={characterLoading || characterSaving || characterResetting}
-                      onClick={() => setConfirmCharacterReset(true)}
-                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-                      <span>Сбросить до стандартного характера</span>
-                    </button>
-                  </div>
-
-                  {/* Предварительный просмотр */}
-                  <div className="rounded-2xl border border-[var(--cx-border)] bg-[var(--cx-bg)] p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Eye className="h-4 w-4 text-[var(--cx-accent-text)]" />
-                        <span className="text-sm font-medium text-[var(--cx-text)]">
-                          Предварительный просмотр
-                        </span>
-                      </div>
-                      <span className="text-[11px] text-[var(--cx-text-muted)]">
-                        Не меняет настройки для пользователей
-                      </span>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={previewPrompt}
-                        maxLength={1000}
-                        onChange={(e) => setPreviewPrompt(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void handlePreviewCharacter();
-                          }
-                        }}
-                        placeholder="Введите тестовый запрос..."
-                        className="min-w-0 flex-1 rounded-xl border border-[var(--cx-border)] bg-[var(--cx-surface)] px-3 py-2 text-base md:text-xs text-[var(--cx-text)] placeholder:text-[var(--cx-text-dim)] focus:border-[var(--cx-accent-border)] focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        disabled={previewLoading || !previewPrompt.trim()}
-                        onClick={() => void handlePreviewCharacter()}
-                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-[var(--cx-accent-border)] bg-[var(--cx-active)] px-3.5 text-xs font-medium text-[var(--cx-accent-text)] transition-colors hover:bg-[var(--cx-accent-soft-hover)] disabled:opacity-50 whitespace-nowrap shrink-0"
-                      >
-                        <Send className="h-3.5 w-3.5" />
-                        <span>{previewLoading ? 'Проверка...' : 'Предварительный просмотр'}</span>
-                      </button>
-                    </div>
-
-                    {previewReplyError && (
-                      <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-                        {previewReplyError}
-                      </div>
-                    )}
-
-                    {previewReply && (
-                      <div className="rounded-xl border border-[var(--cx-border)] bg-[var(--cx-surface)] p-3 space-y-1.5">
-                        <div className="text-[11px] font-medium text-[var(--cx-accent-text)]">
-                          Тестовый ответ ({getCharacterProfileLabel(draftCharacter.profileId, draftCharacter.isDefault)}):
-                        </div>
-                        <div className="text-xs leading-relaxed text-[var(--cx-text-body)] whitespace-pre-wrap">
-                          {previewReply}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </>
               ) : devView === 'users' ? (
                 <>
                   <div className="flex items-center justify-between gap-2">

@@ -159,6 +159,10 @@
           "type": "array",
           "description": "Bounded list of real downloadable files created and attached by the assistant (up to 5)."
         },
+        "generatedImages": {
+          "type": "array",
+          "description": "Bounded list of metadata records for generated images stored safely on disk (up to 4, no base64 blobs)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

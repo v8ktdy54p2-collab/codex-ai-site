@@ -225,3 +225,54 @@ export function isMatchingStandardTraits(traits: AiCharacterTraits): boolean {
     traits.expressiveness === base.expressiveness
   );
 }
+
+const VALID_PROFILE_IDS = new Set<AiCharacterProfileId>([
+  'standard',
+  'friendly',
+  'professional',
+  'serious',
+  'cheerful',
+  'calm',
+  'smart_companion',
+  'concise_helper',
+  'custom',
+]);
+
+export function sanitizeAiCharacterConfig(raw: unknown): AiCharacterConfig {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ...ORIGINAL_STANDARD_CHARACTER,
+      traits: { ...ORIGINAL_STANDARD_CHARACTER.traits },
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawTraits =
+    obj.traits && typeof obj.traits === 'object' ? (obj.traits as Record<string, unknown>) : {};
+  const base = ORIGINAL_STANDARD_CHARACTER.traits;
+  const rawProfile = typeof obj.profileId === 'string' ? (obj.profileId as AiCharacterProfileId) : 'standard';
+  const profileId: AiCharacterProfileId = VALID_PROFILE_IDS.has(rawProfile) ? rawProfile : 'custom';
+  const traits: AiCharacterTraits = {
+    friendliness: clampTraitScore(rawTraits.friendliness, base.friendliness),
+    humor: clampTraitScore(rawTraits.humor, base.humor),
+    seriousness: clampTraitScore(rawTraits.seriousness, base.seriousness),
+    detail: clampTraitScore(rawTraits.detail, base.detail),
+    brevity: clampTraitScore(rawTraits.brevity, base.brevity),
+    proactivity: clampTraitScore(rawTraits.proactivity, base.proactivity),
+    expressiveness: clampTraitScore(rawTraits.expressiveness, base.expressiveness),
+  };
+  const customInstruction =
+    typeof obj.customInstruction === 'string' ? obj.customInstruction.trim().slice(0, 2000) : '';
+  const exactStandard =
+    profileId === 'standard' && !customInstruction && isMatchingStandardTraits(traits);
+  return {
+    isDefault: exactStandard || (obj.isDefault === true && !customInstruction && profileId === 'standard'),
+    profileId: exactStandard ? 'standard' : profileId === 'standard' ? 'custom' : profileId,
+    traits,
+    customInstruction,
+    updatedAt:
+      typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
+        ? Math.round(obj.updatedAt)
+        : 0,
+  };
+}
+

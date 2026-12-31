@@ -59,6 +59,27 @@ export interface FileGenerationStatus {
   format: GeneratedFileFormat;
 }
 
+export interface GeneratedImageMetadata {
+  id: string;
+  filename: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  size: number;
+  width: number;
+  height: number;
+  prompt: string;
+  summary: string;
+  model: string;
+  downloadToken: string;
+  isEdit: boolean;
+  parentImageId?: string;
+  createdAt?: number;
+}
+
+export interface ImageGenerationStatus {
+  stage: 'generating' | 'editing' | 'done';
+  label: string;
+}
+
 export interface MessageSource {
   title: string;
   url: string;
@@ -76,6 +97,8 @@ export interface Message {
   sources?: MessageSource[];
   generatedFiles?: GeneratedFileMetadata[];
   fileStatus?: FileGenerationStatus;
+  generatedImages?: GeneratedImageMetadata[];
+  imageStatus?: ImageGenerationStatus;
 }
 
 export interface Conversation {
@@ -122,6 +145,7 @@ export interface ChatSettings {
   voiceOutputEnabled?: boolean;
   privacyAccepted?: boolean;
   cookieAccepted?: boolean;
+  aiCharacter?: import('../constants/aiCharacter').AiCharacterConfig;
 }
 
 export type UserRole = 'user' | 'developer';

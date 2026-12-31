@@ -122,9 +122,35 @@ service cloud.firestore {
         && (files.size() < 5 || isValidGeneratedFileItem(files[4]));
     }
 
+    function isValidGeneratedImages(images) {
+      return images is list
+        && images.size() <= 4
+        && (images.size() < 1 || isValidGeneratedImageItem(images[0]))
+        && (images.size() < 2 || isValidGeneratedImageItem(images[1]))
+        && (images.size() < 3 || isValidGeneratedImageItem(images[2]))
+        && (images.size() < 4 || isValidGeneratedImageItem(images[3]));
+    }
+
+    function isValidGeneratedImageItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'filename', 'mimeType', 'size', 'width', 'height', 'prompt', 'summary', 'model', 'downloadToken', 'isEdit'])
+        && item.keys().hasOnly(['id', 'filename', 'mimeType', 'size', 'width', 'height', 'prompt', 'summary', 'model', 'downloadToken', 'isEdit'])
+        && item.id is string && item.id.size() >= 11 && item.id.size() <= 67 && item.id.matches('^gi_[a-zA-Z0-9_\\-]+$')
+        && item.filename is string && item.filename.size() >= 1 && item.filename.size() <= 140
+        && item.mimeType is string && item.mimeType in ['image/png', 'image/jpeg', 'image/webp']
+        && item.size is int && item.size >= 0 && item.size <= 20971520
+        && item.width is int && item.width >= 64 && item.width <= 8192
+        && item.height is int && item.height >= 64 && item.height <= 8192
+        && item.prompt is string && item.prompt.size() <= 1200
+        && item.summary is string && item.summary.size() >= 1 && item.summary.size() <= 220
+        && item.model is string && item.model.size() >= 1 && item.model.size() <= 100
+        && item.downloadToken is string && item.downloadToken.size() <= 128
+        && item.isEdit is bool;
+    }
+
     function isValidMessage(data, userId, conversationId, messageId) {
       return data.keys().hasAll(['id', 'userId', 'conversationId', 'role', 'content', 'error', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'userId', 'conversationId', 'role', 'content', 'error', 'model', 'attachmentNames', 'sources', 'generatedFiles', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'conversationId', 'role', 'content', 'error', 'model', 'attachmentNames', 'sources', 'generatedFiles', 'generatedImages', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == messageId && isValidId(data.id)
         && data.userId is string && data.userId == userId && data.userId == request.auth.uid
         && data.conversationId is string && data.conversationId == conversationId && isValidId(data.conversationId)
@@ -135,13 +161,39 @@ service cloud.firestore {
         && (!('attachmentNames' in data) || isValidAttachmentNames(data.attachmentNames))
         && (!('sources' in data) || isValidSources(data.sources))
         && (!('generatedFiles' in data) || isValidGeneratedFiles(data.generatedFiles))
+        && (!('generatedImages' in data) || isValidGeneratedImages(data.generatedImages))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
+    function isValidAiCharacterTraitsMap(traits) {
+      return traits is map
+        && traits.keys().hasAll(['friendliness', 'humor', 'seriousness', 'detail', 'brevity', 'proactivity', 'expressiveness'])
+        && traits.keys().hasOnly(['friendliness', 'humor', 'seriousness', 'detail', 'brevity', 'proactivity', 'expressiveness'])
+        && isValidSliderScore(traits.friendliness)
+        && isValidSliderScore(traits.humor)
+        && isValidSliderScore(traits.seriousness)
+        && isValidSliderScore(traits.detail)
+        && isValidSliderScore(traits.brevity)
+        && isValidSliderScore(traits.proactivity)
+        && isValidSliderScore(traits.expressiveness);
+    }
+
+    function isValidAiCharacterMap(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll(['isDefault', 'profileId', 'traits', 'customInstruction', 'updatedAt'])
+        && cfg.keys().hasOnly(['isDefault', 'profileId', 'traits', 'customInstruction', 'updatedAt'])
+        && cfg.isDefault is bool
+        && cfg.profileId is string
+        && cfg.profileId in ['standard', 'friendly', 'professional', 'serious', 'cheerful', 'calm', 'smart_companion', 'concise_helper', 'custom']
+        && isValidAiCharacterTraitsMap(cfg.traits)
+        && cfg.customInstruction is string && cfg.customInstruction.size() <= 2000
+        && cfg.updatedAt is int && cfg.updatedAt >= 0;
+    }
+
     function isValidSettings(data, userId) {
       return data.keys().hasAll(['userId', 'systemPrompt', 'thinkingLevel', 'activeConversationId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'systemPrompt', 'thinkingLevel', 'activeConversationId', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'privacyAccepted', 'cookieAccepted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'systemPrompt', 'thinkingLevel', 'activeConversationId', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'privacyAccepted', 'cookieAccepted', 'aiCharacter', 'createdAt', 'updatedAt'])
         && data.userId is string && data.userId == userId && data.userId == request.auth.uid
         && data.systemPrompt is string && data.systemPrompt.size() <= 4000
         && data.thinkingLevel is string && data.thinkingLevel in ['LOW', 'MEDIUM', 'HIGH', 'XHIGH']
@@ -156,6 +208,7 @@ service cloud.firestore {
         && (!('voiceOutputEnabled' in data) || data.voiceOutputEnabled is bool)
         && (!('privacyAccepted' in data) || data.privacyAccepted is bool)
         && (!('cookieAccepted' in data) || data.cookieAccepted is bool)
+        && (!('aiCharacter' in data) || isValidAiCharacterMap(data.aiCharacter))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -331,7 +384,12 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'generatedFiles', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'generatedFiles', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'generatedFiles', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'generatedFiles', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'generatedImages', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'generatedImages', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'generatedImages', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'generatedFiles', 'generatedImages', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'error', 'model', 'sources', 'generatedFiles', 'generatedImages', 'updatedAt'])
           );
 
         allow delete: if isVerifiedOwner(userId)
@@ -368,7 +426,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['privacyAccepted', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['cookieAccepted', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['privacyAccepted', 'cookieAccepted', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['systemPrompt', 'thinkingLevel', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'privacyAccepted', 'cookieAccepted', 'activeConversationId', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['systemPrompt', 'thinkingLevel', 'interfaceTheme', 'accentColor', 'chatFontSize', 'memoryEnabled', 'voiceName', 'voiceInputEnabled', 'voiceOutputEnabled', 'privacyAccepted', 'cookieAccepted', 'activeConversationId', 'aiCharacter', 'updatedAt'])
         );
 
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && settingId == 'preferences';

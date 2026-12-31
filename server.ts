@@ -7,8 +7,15 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import dns from 'node:dns';
+import net from 'node:net';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // ignore on runtimes that restrict DNS ordering
+}
 import multer from 'multer';
 import mammoth from 'mammoth';
 import { GoogleGenAI, Modality, ThinkingLevel, Type } from '@google/genai';
@@ -24,6 +31,21 @@ import {
   generateOrEditFiles,
   type PreviousFileRef,
 } from './server/fileGenerator.ts';
+import {
+  canAccessGeneratedImage,
+  isValidGeneratedImageId,
+  loadGeneratedImageBufferAsync,
+  loadGeneratedImageMeta,
+} from './server/imageStore.ts';
+import {
+  detectImageIntent,
+  generateOrEditImage,
+  getCloudflareImageConfig,
+  getGroqConfig,
+  ImageServiceError,
+  type PreviousImageRef,
+} from './server/imageService.ts';
+import { reserveUserImageQuota } from './server/imageQuota.ts';
 import {
   codexAgentHub,
   redactSecrets,
@@ -414,9 +436,10 @@ function isBlockedExternalHost(rawHostname: string): boolean {
 
 async function resolvesToBlockedIp(rawHostname: string): Promise<boolean> {
   const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host || /[\r\n\t\x00-\x1f\s]/.test(host)) return true;
   if (isBlockedExternalHost(host)) return true;
-  // Direct IP literals already cleared above
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+  const ipVersion = net.isIP(host);
+  if (ipVersion !== 0) {
     return false;
   }
   try {
@@ -1349,13 +1372,13 @@ async function startServer(): Promise<void> {
     };
   };
 
-  const chatLimiter = createRateLimiter(60_000, 30, 'чат');
+  const chatLimiter = createRateLimiter(60_000, 60, 'чат');
   const voiceTurnLimiter = createRateLimiter(60_000, 45, 'голос');
   const ttsLimiter = createRateLimiter(60_000, 150, 'озвучка');
   const memoryLimiter = createRateLimiter(60_000, 30, 'память');
   const authCookieLimiter = createRateLimiter(60_000, 40, 'сессия');
   const presenceLimiter = createRateLimiter(60_000, 60, 'присутствие');
-  const filesLimiter = createRateLimiter(60_000, 120, 'файлы');
+  const filesLimiter = createRateLimiter(60_000, 240, 'файлы');
   const adminLimiter = createRateLimiter(60_000, 60, 'панель управления');
   const agentBridgeLimiter = createRateLimiter(60_000, 360, 'агент-устройство');
   const agentPairLimiter = createRateLimiter(60_000, 12, 'подключение устройства');
@@ -1420,7 +1443,10 @@ async function startServer(): Promise<void> {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
     res.setHeader('X-DNS-Prefetch-Control', 'off');
-    res.setHeader('Content-Security-Policy', "object-src 'none'; base-uri 'self'; form-action 'self'");
+    res.setHeader(
+      'Content-Security-Policy',
+      "object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://*.google.com",
+    );
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     }
@@ -1431,7 +1457,7 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // Fast async gzip compression for JSON API responses >= 1 KB (never touches SSE or audio streams)
+  // Fast async gzip compression for JSON API responses >= 512 B (never touches SSE or audio streams)
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     const accept = String(req.headers['accept-encoding'] || '');
     if (!accept.includes('gzip')) {
@@ -1450,7 +1476,7 @@ async function startServer(): Promise<void> {
         return origJson(body);
       }
       const byteLen = Buffer.byteLength(serialized, 'utf8');
-      if (byteLen < 1024) {
+      if (byteLen < 512) {
         return origJson(body);
       }
       zlib.gzip(serialized, { level: 4 }, (err, compressed) => {
@@ -1488,9 +1514,13 @@ async function startServer(): Promise<void> {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const apiKey = getConfiguredApiKey();
+    const cfImg = getCloudflareImageConfig();
+    const groqCfg = getGroqConfig();
     res.json({
       ok: true,
       geminiConfigured: Boolean(apiKey),
+      imageGenConfigured: cfImg.configured,
+      groqConfigured: groqCfg.configured,
       servicePaused: !serverControlState.serviceEnabled,
       models: Array.from(ALLOWED_MODELS),
     });
@@ -1560,7 +1590,19 @@ async function startServer(): Promise<void> {
   };
 
   const verifiedTokenCache = new Map<string, { user: VerifiedFirebaseUser; expiresAt: number }>();
-  const MAX_VERIFIED_TOKEN_CACHE = 500;
+  const invalidTokenCache = new Map<string, number>();
+  const MAX_VERIFIED_TOKEN_CACHE = 1500;
+  const MAX_INVALID_TOKEN_CACHE = 500;
+  let lastCertForceRefreshAt = 0;
+
+  const rememberInvalidToken = (tokenHash: string, nowMs: number): null => {
+    if (invalidTokenCache.size >= MAX_INVALID_TOKEN_CACHE) {
+      const oldest = invalidTokenCache.keys().next().value;
+      if (oldest) invalidTokenCache.delete(oldest);
+    }
+    invalidTokenCache.set(tokenHash, nowMs + 5000);
+    return null;
+  };
 
   const verifyFirebaseIdToken = async (rawToken: string): Promise<VerifiedFirebaseUser | null> => {
     try {
@@ -1577,11 +1619,18 @@ async function startServer(): Promise<void> {
       if (cached) {
         verifiedTokenCache.delete(tokenHash);
       }
+      const invalidUntil = invalidTokenCache.get(tokenHash);
+      if (invalidUntil && invalidUntil > nowMs) {
+        return null;
+      }
+      if (invalidUntil) {
+        invalidTokenCache.delete(tokenHash);
+      }
 
       const parts = rawToken.split('.');
-      if (parts.length !== 3) return null;
+      if (parts.length !== 3) return rememberInvalidToken(tokenHash, nowMs);
       const [headerSeg, payloadSeg, sigSeg] = parts;
-      if (!headerSeg || !payloadSeg || !sigSeg) return null;
+      if (!headerSeg || !payloadSeg || !sigSeg) return rememberInvalidToken(tokenHash, nowMs);
 
       const header = decodeBase64UrlJson<{ alg?: unknown; kid?: unknown }>(headerSeg);
       const payload = decodeBase64UrlJson<{
@@ -1595,38 +1644,49 @@ async function startServer(): Promise<void> {
         email_verified?: unknown;
       }>(payloadSeg);
 
-      if (!header || !payload) return null;
-      if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
-        return null;
+      if (!header || !payload) return rememberInvalidToken(tokenHash, nowMs);
+      if (
+        header.alg !== 'RS256' ||
+        typeof header.kid !== 'string' ||
+        !/^[a-f0-9-]{8,64}$/i.test(header.kid)
+      ) {
+        return rememberInvalidToken(tokenHash, nowMs);
       }
 
       const nowSec = Math.floor(nowMs / 1000);
-      if (payload.aud !== projectId) return null;
-      if (payload.iss !== `https://securetoken.google.com/${projectId}`) return null;
-      if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
-        return null;
+      if (payload.aud !== projectId) return rememberInvalidToken(tokenHash, nowMs);
+      if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+        return rememberInvalidToken(tokenHash, nowMs);
       }
-      if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
-      if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
+      if (typeof payload.sub !== 'string' || !/^[a-zA-Z0-9_-]{4,128}$/.test(payload.sub)) {
+        return rememberInvalidToken(tokenHash, nowMs);
+      }
+      if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+        return rememberInvalidToken(tokenHash, nowMs);
+      }
+      if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+        return rememberInvalidToken(tokenHash, nowMs);
+      }
       if (typeof payload.auth_time !== 'number' || payload.auth_time > nowSec + 300) {
-        return null;
+        return rememberInvalidToken(tokenHash, nowMs);
       }
 
       let certs = await getFirebasePublicCerts(false);
       let certPem = certs[header.kid];
-      if (!certPem) {
+      if (!certPem && nowMs - lastCertForceRefreshAt >= 30_000) {
+        lastCertForceRefreshAt = nowMs;
         certs = await getFirebasePublicCerts(true);
         certPem = certs[header.kid];
       }
       if (typeof certPem !== 'string' || !certPem.includes('BEGIN CERTIFICATE')) {
-        return null;
+        return rememberInvalidToken(tokenHash, nowMs);
       }
 
       const verifier = crypto.createVerify('RSA-SHA256');
       verifier.update(`${headerSeg}.${payloadSeg}`);
       verifier.end();
       const signatureValid = verifier.verify(certPem, Buffer.from(sigSeg, 'base64url'));
-      if (!signatureValid) return null;
+      if (!signatureValid) return rememberInvalidToken(tokenHash, nowMs);
 
       const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
       const emailVerified = payload.email_verified === true;
@@ -1989,6 +2049,13 @@ async function startServer(): Promise<void> {
 
   app.delete('/api/auth/session', authCookieLimiter, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const hasOrigin = typeof req.headers.origin === 'string' && req.headers.origin.trim().length > 0;
+    const hasReferer = typeof req.headers.referer === 'string' && req.headers.referer.trim().length > 0;
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (req.headers.cookie && !hasOrigin && !hasReferer && fetchSite !== 'same-origin' && fetchSite !== 'same-site' && !req.headers['x-requested-with']) {
+      res.status(403).json({ code: 'CSRF_MISSING_ORIGIN', error: 'Запрос отклонён политикой безопасности.' });
+      return;
+    }
     setSessionCookies(req, res, '', 0);
     res.json({ ok: true });
   });
@@ -2115,6 +2182,115 @@ async function startServer(): Promise<void> {
       ? record.mimeType
       : 'application/octet-stream';
     res.setHeader('Content-Type', safeMimeType);
+    res.setHeader('Content-Length', String(buf.length));
+    res.setHeader('Content-Disposition', createContentDisposition(record.filename));
+    res.send(buf);
+  });
+
+  app.get('/api/images/:id/view', filesLimiter, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'private, max-age=604800, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const id = String(req.params.id || '').trim();
+    if (!isValidGeneratedImageId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор изображения.' });
+      return;
+    }
+    const record = loadGeneratedImageMeta(id);
+    if (!record) {
+      res.status(404).json({ error: 'Изображение не найдено или срок его хранения истёк.' });
+      return;
+    }
+    const tokenParam = typeof req.query.t === 'string' ? req.query.t.trim() : null;
+    const tokenAllowed =
+      Boolean(tokenParam) &&
+      canAccessGeneratedImage(record, { token: tokenParam, verifiedUid: null, visitorSid: null });
+    if (!tokenAllowed) {
+      const bearer = extractBearerToken(req);
+      const verified = bearer ? await verifyFirebaseIdToken(bearer) : null;
+      const visitorSid = getVisitorFileSid(req);
+      if (
+        !canAccessGeneratedImage(record, {
+          token: null,
+          verifiedUid: verified?.uid ?? null,
+          visitorSid,
+        })
+      ) {
+        res.status(403).json({ error: 'Нет доступа к этому изображению.' });
+        return;
+      }
+    }
+
+    const etag = `"${record.id}-${record.size}"`;
+    res.setHeader('ETag', etag);
+    if (req.headers['if-none-match'] === etag) {
+      res.status(304).end();
+      return;
+    }
+
+    const buf = await loadGeneratedImageBufferAsync(record);
+    if (!buf) {
+      res.status(404).json({ error: 'Изображение недоступно на сервере.' });
+      return;
+    }
+
+    const safeMime =
+      record.mimeType === 'image/png' ||
+      record.mimeType === 'image/jpeg' ||
+      record.mimeType === 'image/webp'
+        ? record.mimeType
+        : 'application/octet-stream';
+    res.setHeader('Content-Type', safeMime);
+    res.setHeader('Content-Length', String(buf.length));
+    res.setHeader('Content-Disposition', 'inline');
+    res.send(buf);
+  });
+
+  app.get('/api/images/:id/download', filesLimiter, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const id = String(req.params.id || '').trim();
+    if (!isValidGeneratedImageId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор изображения.' });
+      return;
+    }
+    const record = loadGeneratedImageMeta(id);
+    if (!record) {
+      res.status(404).json({ error: 'Изображение не найдено или срок его хранения истёк.' });
+      return;
+    }
+    const tokenParam = typeof req.query.t === 'string' ? req.query.t.trim() : null;
+    const tokenAllowed =
+      Boolean(tokenParam) &&
+      canAccessGeneratedImage(record, { token: tokenParam, verifiedUid: null, visitorSid: null });
+    if (!tokenAllowed) {
+      const bearer = extractBearerToken(req);
+      const verified = bearer ? await verifyFirebaseIdToken(bearer) : null;
+      const visitorSid = getVisitorFileSid(req);
+      if (
+        !canAccessGeneratedImage(record, {
+          token: null,
+          verifiedUid: verified?.uid ?? null,
+          visitorSid,
+        })
+      ) {
+        res.status(403).json({ error: 'Нет доступа к этому изображению.' });
+        return;
+      }
+    }
+
+    const buf = await loadGeneratedImageBufferAsync(record);
+    if (!buf) {
+      res.status(404).json({ error: 'Изображение недоступно на сервере.' });
+      return;
+    }
+
+    const safeMime =
+      record.mimeType === 'image/png' ||
+      record.mimeType === 'image/jpeg' ||
+      record.mimeType === 'image/webp'
+        ? record.mimeType
+        : 'application/octet-stream';
+    res.setHeader('Content-Type', safeMime);
     res.setHeader('Content-Length', String(buf.length));
     res.setHeader('Content-Disposition', createContentDisposition(record.filename));
     res.send(buf);
@@ -2927,6 +3103,14 @@ async function startServer(): Promise<void> {
     activeCharacterConfig = cfg;
   };
 
+  const resolveRequestCharacterConfig = (raw: unknown): ServerAiCharacterConfig => {
+    if (raw && typeof raw === 'object') {
+      const sanitized = sanitizeCharacterConfigInput(raw);
+      if (sanitized) return sanitized;
+    }
+    return activeCharacterConfig;
+  };
+
   const describeTraitLevel = (score: number, low: string, mid: string, high: string): string => {
     if (score >= 70) return high;
     if (score <= 30) return low;
@@ -3194,6 +3378,114 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/character/preview', chatLimiter, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const apiKey = getConfiguredApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        code: 'API_KEY_MISSING',
+        error: 'Ключ GEMINI_API_KEY не настроен на сервере для предварительного просмотра.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      prompt?: unknown;
+      character?: unknown;
+    };
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 1200) : '';
+    if (!prompt) {
+      res.status(400).json({
+        code: 'EMPTY_PREVIEW_PROMPT',
+        error: 'Введите тестовый запрос для предварительного просмотра.',
+      });
+      return;
+    }
+
+    const draftCharacter = sanitizeCharacterConfigInput(body.character);
+    if (!draftCharacter) {
+      res.status(400).json({
+        code: 'INVALID_CHARACTER',
+        error: 'Некорректные параметры характера для предварительного просмотра.',
+      });
+      return;
+    }
+
+    const draftDirective = buildCharacterBehaviorDirective(draftCharacter, false);
+    const previewSystemInstruction = [
+      ...ORIGINAL_BASELINE_CHAT_LINES,
+      draftDirective,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      const ai = getGeminiClient(apiKey);
+      const liteAvailable =
+        !isModelInCooldown('gemini-3.1-flash-lite') &&
+        !isModelDailyExhausted('gemini-3.1-flash-lite') &&
+        !isModelOverloaded('gemini-3.1-flash-lite');
+      const primaryPreviewModel = liteAvailable ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+      const fallbackPreviewModel =
+        primaryPreviewModel === 'gemini-3.1-flash-lite'
+          ? 'gemini-4-hydrogen'
+          : 'gemini-3.1-flash-lite';
+
+      let previewModel = primaryPreviewModel;
+      let reply = '';
+      try {
+        const response = await ai.models.generateContent({
+          model: previewModel,
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          config: {
+            systemInstruction: previewSystemInstruction,
+            thinkingConfig: {
+              thinkingLevel:
+                previewModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+            },
+          },
+        });
+        reply = (response.text || '').trim();
+      } catch (firstErr: unknown) {
+        if (isRateLimitError(firstErr)) {
+          markModelRateLimited(previewModel, getErrorMessage(firstErr));
+        }
+        previewModel = fallbackPreviewModel;
+        const fallbackResponse = await ai.models.generateContent({
+          model: previewModel,
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          config: {
+            systemInstruction: previewSystemInstruction,
+            thinkingConfig: {
+              thinkingLevel:
+                previewModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+            },
+          },
+        });
+        reply = (fallbackResponse.text || '').trim();
+      }
+
+      if (!reply) {
+        res.status(502).json({
+          code: 'EMPTY_PREVIEW_REPLY',
+          error: 'Модель вернула пустой ответ при проверке. Попробуйте ещё раз.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        reply,
+        model: previewModel,
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        code: 'PREVIEW_FAILED',
+        error: `Не удалось получить тестовый ответ: ${getErrorMessage(err).slice(0, 180)}`,
+      });
+    }
+  });
+
   // ── CODEX AGENT (developer-only control plane + authenticated device bridge) ──
   const VALID_AGENT_PLATFORMS = new Set<AgentDevicePlatform>([
     'macos',
@@ -3269,7 +3561,7 @@ async function startServer(): Promise<void> {
     res.json({
       ...codexAgentHub.getSnapshot(),
       geminiConfigured: Boolean(getConfiguredApiKey()),
-      groqConfigured: false,
+      groqConfigured: getGroqConfig().configured,
     });
   });
 
@@ -3842,6 +4134,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/agent-bridge/frame', agentBridgeLimiter, requireAgentDevice, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const device = res.locals.agentDevice as AgentDeviceRecord;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       mimeType?: unknown;
@@ -4051,7 +4344,7 @@ async function startServer(): Promise<void> {
 
     const voiceMode = rawBody.voiceMode === true;
     const activeCharacterDirective = buildCharacterBehaviorDirective(
-      activeCharacterConfig,
+      resolveRequestCharacterConfig(rawBody.aiCharacter),
       voiceMode,
     );
 
@@ -4089,9 +4382,9 @@ async function startServer(): Promise<void> {
 
     const visitorSidForFiles = ensureVisitorFileSid(req, res);
     const bearerForFiles = extractBearerToken(req);
-    const verifiedUserForFiles = bearerForFiles
-      ? await verifyFirebaseIdToken(bearerForFiles).catch(() => null)
-      : null;
+    const verifyUserPromise = bearerForFiles
+      ? verifyFirebaseIdToken(bearerForFiles).catch(() => null)
+      : Promise.resolve(null);
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -4250,12 +4543,15 @@ async function startServer(): Promise<void> {
           typeof rawBody.conversationId === 'string'
             ? rawBody.conversationId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)
             : null;
+        const hasPrevFiles = Array.isArray(previousGeneratedFiles) && previousGeneratedFiles.length > 0;
+        const verifiedUserForFiles = hasPrevFiles ? await verifyUserPromise : null;
         const fileIntent = detectFileIntent(finalUserText, previousGeneratedFiles, {
           verifiedUid: verifiedUserForFiles?.uid ?? null,
           visitorSid: visitorSidForFiles,
         });
 
         if (fileIntent) {
+          const verifiedForCreate = verifiedUserForFiles ?? (await verifyUserPromise);
           const uploadedTextSnippets = attachmentParts
             .filter((p): p is { text: string } => 'text' in p && typeof p.text === 'string')
             .map((p) => p.text.slice(0, 12000))
@@ -4270,7 +4566,7 @@ async function startServer(): Promise<void> {
             userText: effectiveUserText,
             historyMessages: normalizedMessages,
             requestedModel,
-            ownerUid: verifiedUserForFiles?.uid ?? null,
+            ownerUid: verifiedForCreate?.uid ?? null,
             visitorSid: visitorSidForFiles,
             conversationKey,
             signal: abortController.signal,
@@ -4288,6 +4584,78 @@ async function startServer(): Promise<void> {
             res.end();
           }
           return;
+        }
+
+        const previousGeneratedImages = Array.isArray(rawBody.previousGeneratedImages)
+          ? (rawBody.previousGeneratedImages as PreviousImageRef[])
+              .filter((item) => item && typeof item.id === 'string' && isValidGeneratedImageId(item.id))
+              .slice(-8)
+          : [];
+        const firstAttachedImage = validatedFiles.find((item) => item.category === 'image');
+        const imageIntent = await detectImageIntent({
+          ai,
+          userText: finalUserText,
+          historyMessages: normalizedMessages,
+          previousImages: previousGeneratedImages,
+          hasAttachedImage: Boolean(firstAttachedImage),
+          signal: abortController.signal,
+        });
+
+        if (imageIntent) {
+          const verifiedForImage = verifiedUserForFiles ?? (await verifyUserPromise);
+          const quota = reserveUserImageQuota({
+            ownerUid: verifiedForImage?.uid ?? null,
+            visitorSid: visitorSidForFiles,
+            clientIp: req.ip || req.socket.remoteAddress || null,
+          });
+          if (!quota.allowed) {
+            writeEvent({ imageStatus: { stage: 'done', label: '' } });
+            writeEvent({
+              delta: `Вы достигли вашего личного дневного лимита генерации изображений (${quota.limit} в день). Новый лимит автоматически откроется в 00:00 UTC (03:00 МСК).`,
+            });
+            if (!res.writableEnded) {
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }
+            return;
+          }
+
+          try {
+            const { image: createdImage, replyText } = await generateOrEditImage({
+              intent: imageIntent,
+              previousImages: previousGeneratedImages,
+              attachedImageBuffer: firstAttachedImage?.file.buffer ?? null,
+              ownerUid: verifiedForImage?.uid ?? null,
+              visitorSid: visitorSidForFiles,
+              conversationKey,
+              signal: abortController.signal,
+              onStatus: (stage, label) => {
+                writeEvent({ imageStatus: { stage, label } });
+              },
+            });
+            quota.commit();
+
+            writeEvent({ generatedImage: createdImage });
+            writeEvent({ delta: replyText });
+            if (!res.writableEnded) {
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }
+            return;
+          } catch (imgErr: unknown) {
+            quota.release();
+            const userFriendly =
+              imgErr instanceof ImageServiceError
+                ? imgErr.userMessage
+                : 'Не удалось создать изображение. Попробуйте ещё раз чуть позже.';
+            writeEvent({ imageStatus: { stage: 'done', label: '' } });
+            writeEvent({ delta: userFriendly });
+            if (!res.writableEnded) {
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }
+            return;
+          }
         }
       }
 
@@ -4411,10 +4779,10 @@ async function startServer(): Promise<void> {
           return 18000;
         }
         if (voiceMode) {
-          const voiceTimeouts = [3200, 4200, 5500, 7000];
+          const voiceTimeouts = [2600, 3600, 4800, 6200];
           return voiceTimeouts[Math.min(attemptIndex, voiceTimeouts.length - 1)];
         }
-        const baseTimeouts = [4500, 6000, 7500, 9000];
+        const baseTimeouts = [3800, 5000, 6500, 8000];
         return baseTimeouts[Math.min(attemptIndex, baseTimeouts.length - 1)];
       };
 
@@ -4468,13 +4836,11 @@ async function startServer(): Promise<void> {
       }
 
       const isFreshPrompt = isFreshInfoQuery(finalUserText) || isGeneralNewsQuery(finalUserText);
-      const shouldSearchWeb =
-        validatedFiles.length === 0 &&
-        (voiceMode ? isFreshPrompt : isFreshPrompt || normalizeSearchQuery(finalUserText) !== null);
+      const shouldSearchWeb = validatedFiles.length === 0 && isFreshPrompt;
 
       let initialWebContext = '';
       if (shouldSearchWeb) {
-        const searchCapMs = voiceMode ? 320 : isFreshPrompt ? 700 : 420;
+        const searchCapMs = voiceMode ? 180 : 380;
         try {
           const searchResult = await Promise.race([
             fetchMultiSiteSourcesFallback(finalUserText, abortController.signal),
@@ -4611,8 +4977,8 @@ async function startServer(): Promise<void> {
             laneConfigs.push({
               model: secondaryModel,
               thinking: secThinking,
-              timeoutMs: 7000,
-              delayMs: 1800,
+              timeoutMs: 6000,
+              delayMs: 1200,
             });
           }
         } else {
@@ -4631,23 +4997,23 @@ async function startServer(): Promise<void> {
             laneConfigs.push({
               model: secondaryModel,
               thinking: secThinking,
-              timeoutMs: secondaryModel === 'gemini-4-hydrogen' ? 4500 : 5500,
+              timeoutMs: secondaryModel === 'gemini-4-hydrogen' ? 4000 : 5000,
               delayMs: voiceMode
                 ? primaryModel === 'gemini-3.5-flash-lite'
-                  ? 1100
-                  : 600
+                  ? 400
+                  : 280
                 : primaryModel === 'gemini-4-hydrogen'
                   ? isDeepThinking
-                    ? 3000
-                    : 1100
-                  : 1000,
+                    ? 1600
+                    : 450
+                  : 400,
             });
           } else if (primaryModel === 'gemini-3.1-flash-lite' || primaryModel === 'gemini-3.5-flash-lite') {
             laneConfigs.push({
               model: primaryModel,
               thinking: priThinking,
-              timeoutMs: 5500,
-              delayMs: 1200,
+              timeoutMs: 4800,
+              delayMs: 900,
             });
           }
         }
@@ -5411,6 +5777,7 @@ async function startServer(): Promise<void> {
         memoryEnabled?: unknown;
         memories?: unknown;
         pastChatsContext?: unknown;
+        aiCharacter?: unknown;
       } = {};
       if (typeof req.body?.payload === 'string') {
         try {
@@ -5513,7 +5880,7 @@ async function startServer(): Promise<void> {
       }).format(new Date());
 
       const activeVoiceCharacterDirective = buildCharacterBehaviorDirective(
-        activeCharacterConfig,
+        resolveRequestCharacterConfig(meta.aiCharacter),
         true,
       );
 
@@ -5544,7 +5911,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
 
       const rawHistory = Array.isArray(meta.history) ? meta.history : [];
       const normalizedHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-      for (const m of rawHistory.slice(-12)) {
+      for (const m of rawHistory.slice(-8)) {
         if (!m || typeof m !== 'object') continue;
         const role = (m as { role?: unknown }).role;
         const content = typeof (m as { content?: unknown }).content === 'string'
@@ -5749,7 +6116,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
             model: secondaryModel,
             thinking: thinkingForVoiceModel(secondaryModel),
             timeoutMs: baseLaneTimeoutMs + 400,
-            delayMs: primaryModel === 'gemini-3.1-flash-lite' ? 450 : 380,
+            delayMs: primaryModel === 'gemini-3.1-flash-lite' ? 280 : 220,
           });
         }
 
@@ -5910,7 +6277,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
             const searchRes = await Promise.race([
               fetchMultiSiteSourcesFallback(transcript, abortController.signal),
               new Promise<{ sources: GroundingSourceItem[]; contextText: string }>((resolve) =>
-                setTimeout(() => resolve({ sources: [], contextText: '' }), 380),
+                setTimeout(() => resolve({ sources: [], contextText: '' }), 200),
               ),
             ]);
             if (!searchRes.contextText) return false;
@@ -6163,8 +6530,8 @@ AI: <сразу твой короткий (1–3 предложения), жив
     return Buffer.concat([header, audioBytes]);
   }
 
-  const TTS_PHRASE_CACHE_MAX = 80;
-  const TTS_PHRASE_CACHE_MAX_LEN = 220;
+  const TTS_PHRASE_CACHE_MAX = 200;
+  const TTS_PHRASE_CACHE_MAX_LEN = 280;
   const TTS_PHRASE_CACHE_MAX_BYTES = 2 * 24000 * 18; // ~18s of 24kHz 16-bit mono PCM
   const ttsPhraseCache = new Map<string, Buffer>();
 
@@ -6263,7 +6630,7 @@ AI: <сразу твой короткий (1–3 предложения), жив
     }
 
     const abortController = new AbortController();
-    const timeoutTimer = setTimeout(() => abortController.abort(), 22000);
+    const timeoutTimer = setTimeout(() => abortController.abort(), 14000);
     res.on('close', () => {
       if (!res.writableEnded) {
         abortController.abort();
@@ -7104,6 +7471,9 @@ AI: <сразу твой короткий (1–3 предложения), жив
   httpServer.keepAliveTimeout = 65000;
   httpServer.headersTimeout = 66000;
   httpServer.maxHeadersCount = 100;
+  httpServer.on('connection', (socket) => {
+    socket.setNoDelay(true);
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const viteClientNoReloadStub = `
@@ -7365,8 +7735,20 @@ export class ErrorOverlay {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Codex AI server listening on http://0.0.0.0:${PORT}`);
-    // Pre-warm DNS/TCP/TLS connection pool to Gemini API so first user request has no handshake delay
-    void fetch('https://generativelanguage.googleapis.com/', { method: 'HEAD' }).catch(() => {});
+    // Pre-warm DNS/TCP/TLS connection pool to Gemini API and Google auth public certs
+    const warmConnections = () => {
+      void fetch('https://generativelanguage.googleapis.com/', { method: 'HEAD' }).catch(() => {});
+      void getFirebasePublicCerts(false).catch(() => {});
+      if (getGroqConfig().configured) {
+        void fetch('https://api.groq.com/', { method: 'HEAD' }).catch(() => {});
+      }
+      if (getCloudflareImageConfig().configured) {
+        void fetch('https://api.cloudflare.com/', { method: 'HEAD' }).catch(() => {});
+      }
+    };
+    warmConnections();
+    const keepWarmTimer = setInterval(warmConnections, 4 * 60 * 1000);
+    keepWarmTimer.unref?.();
   });
 }
 

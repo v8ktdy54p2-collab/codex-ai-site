@@ -150,7 +150,7 @@ export function extractSpeakableChunks(
   let pendingGroup = '';
   let pendingGroupStart = 0;
   let pendingGroupEnd = 0;
-  const maxMergedChunkLen = 200;
+  const maxMergedChunkLen = 140;
 
   const flushPendingGroup = () => {
     if (pendingGroup) {
@@ -1096,6 +1096,34 @@ export async function playTtsStreamResponse(
     }
   }, 350);
 
+  // Адаптивный джиттер-буфер: накапливаем ~160 мс аудио перед стартом (или до 120 мс ожидания),
+  // чтобы речь не заикалась и не зависала посередине фразы при скачках сети.
+  const PREBUFFER_TARGET_BYTES = Math.round(sampleRate * 2 * 0.16);
+  const PREBUFFER_MAX_WAIT_MS = 120;
+  let prebufferChunks: Uint8Array[] = [];
+  let prebufferBytes = 0;
+  let prebufferStartedAt = 0;
+  let prebufferFlushed = timeline?.hadAudioBefore === true;
+
+  const flushPrebuffer = (isFinalFlush: boolean) => {
+    if (prebufferFlushed || prebufferChunks.length === 0) return;
+    prebufferFlushed = true;
+    if (prebufferChunks.length === 1) {
+      schedulePcmChunk(prebufferChunks[0], scheduledCount === 0);
+    } else {
+      const merged = new Uint8Array(prebufferBytes);
+      let off = 0;
+      for (const c of prebufferChunks) {
+        merged.set(c, off);
+        off += c.length;
+      }
+      schedulePcmChunk(merged, scheduledCount === 0);
+    }
+    prebufferChunks = [];
+    prebufferBytes = 0;
+    if (isFinalFlush && scheduledCount === 0) return;
+  };
+
   const schedulePcmChunk = (rawChunk: Uint8Array, isVeryFirstChunkOfTurn: boolean) => {
     if (options.signal?.aborted || playbackGeneration !== genAtStart) return;
 
@@ -1123,9 +1151,11 @@ export async function playTtsStreamResponse(
     }
 
     const now = ctx.currentTime;
-    const hadDiscontinuity = nextStartTime === 0 || nextStartTime < now + 0.004;
+    const hadDiscontinuity = nextStartTime === 0 || nextStartTime < now + 0.008;
     if (hadDiscontinuity) {
-      nextStartTime = now + (isVeryFirstChunkOfTurn ? 0.01 : 0.005);
+      // На старте хода даём 40 мс запаса; при повторной микропаузе в потоке — 60 мс подушку,
+      // чтобы не было серии зависаний и рывков посреди фразы.
+      nextStartTime = now + (isVeryFirstChunkOfTurn ? 0.04 : 0.06);
     }
 
     // Короткий мягкий fade-in (4 мс) только на старте нового потока или после микропаузы — убирает щелчки
@@ -1186,9 +1216,24 @@ export async function playTtsStreamResponse(
             throw new DOMException('Aborted', 'AbortError');
           }
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            flushPrebuffer(true);
+            break;
+          }
           if (value && value.length > 0) {
-            schedulePcmChunk(value, scheduledCount === 0);
+            if (!prebufferFlushed) {
+              if (prebufferStartedAt === 0) prebufferStartedAt = Date.now();
+              prebufferChunks.push(value);
+              prebufferBytes += value.length;
+              if (
+                prebufferBytes >= PREBUFFER_TARGET_BYTES ||
+                Date.now() - prebufferStartedAt >= PREBUFFER_MAX_WAIT_MS
+              ) {
+                flushPrebuffer(false);
+              }
+            } else {
+              schedulePcmChunk(value, scheduledCount === 0);
+            }
           }
         }
         if (scheduledCount === 0) {

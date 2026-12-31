@@ -1225,10 +1225,30 @@ export function VoiceModeOverlay({
 
         // Очередь озвучивания предложений параллельно потоковому ответу ИИ на единой шкале AudioContext
         const pendingSentenceTexts: string[] = [];
+        const prefetchedMap = new Map<number, Promise<Response | null>>();
+        const PREFETCH_LOOKAHEAD = 2;
         const turnTimeline: TtsPlaybackTimeline = { nextStartTime: 0, hadAudioBefore: false };
         let streamFinished = false;
+        let currentCursor = 0;
         const queueSignal: { wake: (() => void) | null } = { wake: null };
+
+        const fillPrefetchWindow = (fromCursor: number) => {
+          if (!voiceOutputEnabled || abortController.signal.aborted) return;
+          const endIdx = Math.min(pendingSentenceTexts.length, fromCursor + PREFETCH_LOOKAHEAD + 1);
+          for (let i = fromCursor; i < endIdx; i++) {
+            if (!prefetchedMap.has(i)) {
+              const p = startTtsStreamFetch(
+                pendingSentenceTexts[i],
+                voiceName,
+                abortController.signal,
+              ).catch(() => null);
+              prefetchedMap.set(i, p);
+            }
+          }
+        };
+
         const wakeWorker = () => {
+          fillPrefetchWindow(currentCursor);
           const fn = queueSignal.wake;
           queueSignal.wake = null;
           fn?.();
@@ -1254,26 +1274,6 @@ export function VoiceModeOverlay({
 
         const runTtsQueueWorker = async (): Promise<void> => {
           if (!voiceOutputEnabled) return;
-          let prefetchedIndex = -1;
-          let prefetchedStreamPromise: Promise<Response | null> | null = null;
-
-          const startPrefetchIfReady = (idx: number) => {
-            if (
-              idx < pendingSentenceTexts.length &&
-              prefetchedIndex !== idx &&
-              !abortController.signal.aborted
-            ) {
-              prefetchedIndex = idx;
-              const p = startTtsStreamFetch(
-                pendingSentenceTexts[idx],
-                voiceName,
-                abortController.signal,
-              );
-              prefetchedStreamPromise = p.catch(() => null);
-            }
-          };
-
-          let cursor = 0;
           let bargeMonitorStarted = false;
 
           while (true) {
@@ -1287,7 +1287,7 @@ export function VoiceModeOverlay({
               return;
             }
 
-            if (cursor >= pendingSentenceTexts.length) {
+            if (currentCursor >= pendingSentenceTexts.length) {
               if (streamFinished) {
                 break;
               }
@@ -1297,7 +1297,11 @@ export function VoiceModeOverlay({
               continue;
             }
 
+            const cursor = currentCursor;
             const chunkText = pendingSentenceTexts[cursor];
+
+            // Мгновенно запускаем предзагрузку следующих 2 предложений, пока текущее стримится и звучит
+            fillPrefetchWindow(cursor);
 
             const handleAudioStarted = () => {
               if (
@@ -1319,11 +1323,12 @@ export function VoiceModeOverlay({
                 bargeMonitorStarted = true;
                 void startPlaybackBargeInMonitor(sessionGen, turnGen);
               }
-              startPrefetchIfReady(cursor + 1);
+              fillPrefetchWindow(cursor + 1);
             };
 
-            const prefetched =
-              prefetchedIndex === cursor ? await prefetchedStreamPromise : null;
+            const existingPrefetch = prefetchedMap.get(cursor);
+            prefetchedMap.delete(cursor);
+            const prefetched = existingPrefetch ? await existingPrefetch : null;
             const currentStreamPromise = prefetched
               ? Promise.resolve(prefetched)
               : startTtsStreamFetch(
@@ -1332,8 +1337,7 @@ export function VoiceModeOverlay({
                   abortController.signal,
                 );
 
-            // Предзагрузка следующего предложения, пока текущее стримится и звучит
-            startPrefetchIfReady(cursor + 1);
+            fillPrefetchWindow(cursor + 1);
 
             try {
               await playTtsStreamResponse(currentStreamPromise, {
@@ -1353,7 +1357,7 @@ export function VoiceModeOverlay({
               }
               let recoveredWithSameVoice = false;
               try {
-                await new Promise<void>((resolve) => window.setTimeout(resolve, 350));
+                await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
                 if (abortController.signal.aborted) return;
                 const retryPromise = startTtsStreamFetch(
                   chunkText,
@@ -1397,7 +1401,7 @@ export function VoiceModeOverlay({
               }
             }
 
-            cursor += 1;
+            currentCursor += 1;
           }
         };
 

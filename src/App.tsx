@@ -43,6 +43,7 @@ import {
 } from './constants/themes';
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from './constants/voices';
 import { stopAllTtsPlayback, unlockVoiceAudioOutput } from './utils/voiceAudio';
+import { sanitizeAiCharacterConfig } from './constants/aiCharacter';
 import {
   appendMessageInCloud,
   auth,
@@ -105,6 +106,8 @@ import type {
   Conversation,
   FileGenerationStatus,
   GeneratedFileMetadata,
+  GeneratedImageMetadata,
+  ImageGenerationStatus,
   MemoryCategory,
   MemoryItem,
   Message,
@@ -187,7 +190,17 @@ function sanitizeConversationsList(parsed: unknown): Conversation[] {
             Array.isArray(m.generatedFiles) && m.generatedFiles.length > 0
               ? m.generatedFiles
               : undefined;
-          if (m.role === 'assistant' && !m.error && !safeContent.trim() && !safeGeneratedFiles) {
+          const safeGeneratedImages =
+            Array.isArray(m.generatedImages) && m.generatedImages.length > 0
+              ? m.generatedImages
+              : undefined;
+          if (
+            m.role === 'assistant' &&
+            !m.error &&
+            !safeContent.trim() &&
+            !safeGeneratedFiles &&
+            !safeGeneratedImages
+          ) {
             return {
               ...m,
               id: sanitizeFirestoreId(typeof m.id === 'string' && m.id ? m.id : createId()),
@@ -204,6 +217,7 @@ function sanitizeConversationsList(parsed: unknown): Conversation[] {
             attachments: Array.isArray(m.attachments) ? m.attachments : undefined,
             sources: Array.isArray(m.sources) && m.sources.length > 0 ? m.sources : undefined,
             generatedFiles: safeGeneratedFiles,
+            generatedImages: safeGeneratedImages,
           };
         });
 
@@ -259,6 +273,7 @@ function loadSettings(): ChatSettings {
         typeof parsed.voiceInputEnabled === 'boolean' ? parsed.voiceInputEnabled : true,
       voiceOutputEnabled:
         typeof parsed.voiceOutputEnabled === 'boolean' ? parsed.voiceOutputEnabled : true,
+      aiCharacter: parsed.aiCharacter ? sanitizeAiCharacterConfig(parsed.aiCharacter) : undefined,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -1141,6 +1156,10 @@ export default function App() {
                     cm.generatedFiles && cm.generatedFiles.length > 0
                       ? cm.generatedFiles
                       : local?.generatedFiles,
+                  generatedImages:
+                    cm.generatedImages && cm.generatedImages.length > 0
+                      ? cm.generatedImages
+                      : local?.generatedImages,
                 };
               });
             const now = Date.now();
@@ -1185,7 +1204,8 @@ export default function App() {
             m.role === 'assistant' &&
             !m.error &&
             !(m.content || '').trim() &&
-            !(m.generatedFiles && m.generatedFiles.length > 0)
+            !(m.generatedFiles && m.generatedFiles.length > 0) &&
+            !(m.generatedImages && m.generatedImages.length > 0)
           ),
       ),
     }));
@@ -1679,6 +1699,7 @@ export default function App() {
       let latestContent = '';
       let latestError = false;
       let latestGeneratedFiles: GeneratedFileMetadata[] = [];
+      let latestGeneratedImages: GeneratedImageMetadata[] = [];
       let rafId: number | null = null;
       let pendingPatch: Partial<Message> | null = null;
 
@@ -1703,6 +1724,7 @@ export default function App() {
         if (patch.content !== undefined) latestContent = patch.content;
         if (patch.error !== undefined) latestError = patch.error;
         if (patch.generatedFiles !== undefined) latestGeneratedFiles = patch.generatedFiles;
+        if (patch.generatedImages !== undefined) latestGeneratedImages = patch.generatedImages;
 
         if (immediate || typeof requestAnimationFrame === 'undefined') {
           if (rafId !== null) {
@@ -1750,6 +1772,16 @@ export default function App() {
             downloadToken: f.downloadToken,
           }));
 
+        const previousGeneratedImages = (currentConv?.messages ?? [])
+          .flatMap((m) => (Array.isArray(m.generatedImages) ? m.generatedImages : []))
+          .slice(-8)
+          .map((img) => ({
+            id: img.id,
+            prompt: img.prompt,
+            summary: img.summary,
+            downloadToken: img.downloadToken,
+          }));
+
         const payload = {
           conversationId,
           model: modelId,
@@ -1765,6 +1797,8 @@ export default function App() {
             : [],
           pastChatsContext,
           previousGeneratedFiles,
+          previousGeneratedImages,
+          ...(settings.aiCharacter ? { aiCharacter: settings.aiCharacter } : {}),
         };
 
         const authToken = auth.currentUser
@@ -1804,7 +1838,7 @@ export default function App() {
             if (fetchErr instanceof Error && fetchErr.name === 'AbortError') {
               throw fetchErr;
             }
-            await new Promise((resolve) => setTimeout(resolve, 700));
+            await new Promise((resolve) => setTimeout(resolve, 180));
             if (controller.signal.aborted) {
               throw new DOMException('Aborted', 'AbortError');
             }
@@ -1846,6 +1880,8 @@ export default function App() {
                 modelUsed?: string;
                 fileStatus?: FileGenerationStatus;
                 generatedFile?: GeneratedFileMetadata;
+                imageStatus?: ImageGenerationStatus;
+                generatedImage?: GeneratedImageMetadata;
               };
               if (parsed.modelUsed) {
                 const usedLabel =
@@ -1855,6 +1891,15 @@ export default function App() {
               }
               if (parsed.fileStatus) {
                 updateAssistantMessage({ fileStatus: parsed.fileStatus }, true);
+              }
+              if (parsed.imageStatus) {
+                updateAssistantMessage(
+                  {
+                    imageStatus:
+                      parsed.imageStatus.stage === 'done' ? undefined : parsed.imageStatus,
+                  },
+                  true,
+                );
               }
               if (parsed.generatedFile && parsed.generatedFile.id) {
                 const exists = latestGeneratedFiles.some(
@@ -1868,6 +1913,18 @@ export default function App() {
                   true,
                 );
               }
+              if (parsed.generatedImage && parsed.generatedImage.id) {
+                const exists = latestGeneratedImages.some(
+                  (img) => img.id === parsed.generatedImage!.id,
+                );
+                if (!exists) {
+                  latestGeneratedImages = [...latestGeneratedImages, parsed.generatedImage];
+                }
+                updateAssistantMessage(
+                  { generatedImages: [...latestGeneratedImages], imageStatus: undefined },
+                  true,
+                );
+              }
               if (parsed.error) {
                 receivedError = true;
                 updateAssistantMessage(
@@ -1875,6 +1932,7 @@ export default function App() {
                     content: parsed.error,
                     error: true,
                     fileStatus: undefined,
+                    imageStatus: undefined,
                   },
                   true,
                 );
@@ -1883,7 +1941,10 @@ export default function App() {
               if (parsed.delta) {
                 const isFirstDelta = accumulated.length === 0;
                 accumulated += parsed.delta;
-                updateAssistantMessage({ content: accumulated, error: false }, isFirstDelta);
+                updateAssistantMessage(
+                  { content: accumulated, error: false, imageStatus: undefined },
+                  isFirstDelta,
+                );
               }
             } catch {
               // Игнорируем неполную строку SSE
@@ -1925,14 +1986,29 @@ export default function App() {
             }
           }
 
-          if ((accumulated.length > 0 || latestGeneratedFiles.length > 0) && !receivedError) {
+          if (
+            (accumulated.length > 0 ||
+              latestGeneratedFiles.length > 0 ||
+              latestGeneratedImages.length > 0) &&
+            !receivedError
+          ) {
             updateAssistantMessage(
-              { content: accumulated, error: false, fileStatus: undefined },
+              {
+                content: accumulated,
+                error: false,
+                fileStatus: undefined,
+                imageStatus: undefined,
+              },
               true,
             );
           }
 
-          if (!accumulated.trim() && latestGeneratedFiles.length === 0 && !receivedError) {
+          if (
+            !accumulated.trim() &&
+            latestGeneratedFiles.length === 0 &&
+            latestGeneratedImages.length === 0 &&
+            !receivedError
+          ) {
             throw new Error('EMPTY_SSE_STREAM');
           }
         };
@@ -1946,7 +2022,7 @@ export default function App() {
             !controller.signal.aborted &&
             accumulated.length === 0
           ) {
-            await new Promise((resolve) => setTimeout(resolve, 500));
+            await new Promise((resolve) => setTimeout(resolve, 150));
             if (controller.signal.aborted || userAbortedRef.current) {
               throw streamErr;
             }
@@ -2001,15 +2077,20 @@ export default function App() {
           );
           return;
         }
-        if (accumulated.trim().length > 0 || latestGeneratedFiles.length > 0) {
+        if (
+          accumulated.trim().length > 0 ||
+          latestGeneratedFiles.length > 0 ||
+          latestGeneratedImages.length > 0
+        ) {
           updateAssistantMessage(
             {
               content:
-                latestGeneratedFiles.length > 0
+                latestGeneratedFiles.length > 0 || latestGeneratedImages.length > 0
                   ? accumulated
                   : `${accumulated}\n\n*Соединение прервалось до окончания ответа. Нажмите «Заново», чтобы повторить.*`,
               error: false,
               fileStatus: undefined,
+              imageStatus: undefined,
             },
             true,
           );
@@ -2019,6 +2100,7 @@ export default function App() {
               content: 'Соединение с сервером Codex AI прервалось. Нажмите «Повторить».',
               error: true,
               fileStatus: undefined,
+              imageStatus: undefined,
             },
             true,
           );
@@ -2043,7 +2125,9 @@ export default function App() {
         if (
           cloudUser &&
           !skippedCloudSave &&
-          (latestContent.trim() || latestGeneratedFiles.length > 0)
+          (latestContent.trim() ||
+            latestGeneratedFiles.length > 0 ||
+            latestGeneratedImages.length > 0)
         ) {
           const convMeta = conversationsRef.current.find((c) => c.id === conversationId);
           pendingCloudMsgIdsRef.current.add(assistantMessageId);
@@ -2065,6 +2149,8 @@ export default function App() {
                   model: latestModelLabel,
                   generatedFiles:
                     latestGeneratedFiles.length > 0 ? latestGeneratedFiles : undefined,
+                  generatedImages:
+                    latestGeneratedImages.length > 0 ? latestGeneratedImages : undefined,
                 },
                 convMeta ? { title: convMeta.title, model: convMeta.model } : undefined,
               );
@@ -2120,7 +2206,7 @@ export default function App() {
         }
       }
     },
-    [settings.systemPrompt, settings.thinkingLevel, user, applyMemoryChanges],
+    [settings.systemPrompt, settings.thinkingLevel, settings.aiCharacter, user, applyMemoryChanges],
   );
 
   const sendMessage = useCallback(
@@ -2690,6 +2776,7 @@ export default function App() {
             : [],
           pastChatsContext,
           voiceMode: true,
+          ...(settings.aiCharacter ? { aiCharacter: settings.aiCharacter } : {}),
         };
 
         const res = await fetch('/api/chat', {
@@ -2893,6 +2980,7 @@ export default function App() {
       hydrateUnloadedCloudConversations,
       settings.systemPrompt,
       settings.thinkingLevel,
+      settings.aiCharacter,
       applyMemoryChanges,
     ],
   );
@@ -2967,6 +3055,7 @@ export default function App() {
               }))
             : [],
           pastChatsContext,
+          ...(settings.aiCharacter ? { aiCharacter: settings.aiCharacter } : {}),
         }),
       );
 
@@ -3338,6 +3427,7 @@ export default function App() {
       selectedModel,
       flushLocalStorage,
       settings.systemPrompt,
+      settings.aiCharacter,
       applyMemoryChanges,
     ],
   );
@@ -3454,6 +3544,9 @@ export default function App() {
         voiceName: normalizeVoiceName(next.voiceName),
         voiceInputEnabled: next.voiceInputEnabled !== false,
         voiceOutputEnabled: next.voiceOutputEnabled !== false,
+        ...(next.aiCharacter
+          ? { aiCharacter: sanitizeAiCharacterConfig(next.aiCharacter) }
+          : {}),
       }).catch(() => {});
     }
   };

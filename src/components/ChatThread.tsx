@@ -20,7 +20,12 @@ import {
   stopAllTtsPlayback,
   subscribeTtsPlayback,
 } from '../utils/voiceAudio';
-import type { GeneratedFileMetadata, Message, VoiceName } from '../types/chat';
+import type {
+  GeneratedFileMetadata,
+  GeneratedImageMetadata,
+  Message,
+  VoiceName,
+} from '../types/chat';
 import { CodexLogo } from './CodexLogo';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
@@ -28,6 +33,11 @@ import {
   FilePreviewModal,
   GeneratedFileCard,
 } from './GeneratedFileCard';
+import {
+  GeneratedImageCard,
+  ImageGenerationStatusCard,
+  ImagePreviewModal,
+} from './GeneratedImageCard';
 
 const loadMarkdownMessage = () =>
   import('./MarkdownMessage').then((mod) => ({ default: mod.MarkdownMessage }));
@@ -222,6 +232,7 @@ interface AssistantMessageRowProps {
   onRegenerate: () => void;
   onOpenSettings: () => void;
   onPreviewFile: (file: GeneratedFileMetadata) => void;
+  onPreviewImage: (image: GeneratedImageMetadata) => void;
   onRequestEditFile?: (file: GeneratedFileMetadata) => void;
 }
 
@@ -240,6 +251,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   onRegenerate,
   onOpenSettings,
   onPreviewFile,
+  onPreviewImage,
   onRequestEditFile,
 }: AssistantMessageRowProps) {
   const currentlyStreaming = isStreaming && isLastAssistant;
@@ -283,7 +295,8 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
         {msg.error ||
         (!currentlyStreaming &&
           !(msg.content || '').trim() &&
-          !(msg.generatedFiles && msg.generatedFiles.length > 0)) ? (
+          !(msg.generatedFiles && msg.generatedFiles.length > 0) &&
+          !(msg.generatedImages && msg.generatedImages.length > 0)) ? (
           <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-[var(--cx-text)] space-y-2.5">
             <div className="flex items-start gap-2.5">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
@@ -319,7 +332,11 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
               <FileGenerationStatusBar status={msg.fileStatus} />
             )}
 
-            {((msg.content || '').length > 0 || (currentlyStreaming && !msg.fileStatus)) && (
+            {currentlyStreaming && msg.imageStatus && msg.imageStatus.stage !== 'done' && (
+              <ImageGenerationStatusCard status={msg.imageStatus} />
+            )}
+
+            {((msg.content || '').length > 0 || (currentlyStreaming && !msg.fileStatus && !msg.imageStatus)) && (
               <ErrorBoundary
                 fallback={() => (
                   <div className="codex-chat-text whitespace-pre-wrap text-[var(--cx-text)] break-words">
@@ -336,10 +353,22 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
                 >
                   <MarkdownMessage
                     content={msg.content}
-                    isStreaming={currentlyStreaming && !msg.fileStatus}
+                    isStreaming={currentlyStreaming && !msg.fileStatus && !msg.imageStatus}
                   />
                 </Suspense>
               </ErrorBoundary>
+            )}
+
+            {msg.generatedImages && msg.generatedImages.length > 0 && (
+              <div className="space-y-2.5">
+                {msg.generatedImages.map((img) => (
+                  <GeneratedImageCard
+                    key={img.id}
+                    image={img}
+                    onOpen={onPreviewImage}
+                  />
+                ))}
+              </div>
             )}
 
             {msg.generatedFiles && msg.generatedFiles.length > 0 && (
@@ -490,6 +519,7 @@ export function ChatThread({
   }, []);
   const [ttsErrorText, setTtsErrorText] = useState<string | null>(null);
   const [previewFile, setPreviewFile] = useState<GeneratedFileMetadata | null>(null);
+  const [previewImage, setPreviewImage] = useState<GeneratedImageMetadata | null>(null);
 
   autoScrollRef.current = autoScroll;
 
@@ -875,6 +905,7 @@ export function ChatThread({
                 onRegenerate={onRegenerate}
                 onOpenSettings={onOpenSettings}
                 onPreviewFile={setPreviewFile}
+                onPreviewImage={setPreviewImage}
                 onRequestEditFile={onRequestEditFile}
               />
             );
@@ -903,6 +934,7 @@ export function ChatThread({
       {previewFile && (
         <FilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
       )}
+      <ImagePreviewModal image={previewImage} onClose={() => setPreviewImage(null)} />
     </div>
   );
 }
