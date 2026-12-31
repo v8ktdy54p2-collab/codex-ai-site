@@ -70,7 +70,23 @@ const SAFE_CF_MODEL_REGEX = /^@cf\/[a-z0-9._-]+\/[a-z0-9._-]+$/i;
 const SAFE_CF_ACCOUNT_REGEX = /^[a-f0-9]{16,64}$/i;
 
 function cleanEnv(raw: string | undefined): string {
-  return (raw || '').trim().replace(/^["']|["']$/g, '').trim();
+  return (raw || '')
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+}
+
+function normalizeCloudflareAccountId(raw: string | undefined): string {
+  const cleaned = cleanEnv(raw);
+  if (!cleaned) return '';
+  if (SAFE_CF_ACCOUNT_REGEX.test(cleaned)) return cleaned.toLowerCase();
+  const hexMatch = cleaned.match(/[a-f0-9]{32}/i);
+  return hexMatch ? hexMatch[0].toLowerCase() : '';
+}
+
+function normalizeCloudflareToken(raw: string | undefined): string {
+  return cleanEnv(raw).replace(/^bearer\s+/i, '').trim();
 }
 
 export function getGroqConfig(): { configured: boolean; apiKey: string; model: string } {
@@ -93,16 +109,25 @@ export function getCloudflareAccountPool(): CloudflareAccountCred[] {
   const pool: CloudflareAccountCred[] = [];
   const seen = new Set<string>();
   const tryPush = (rawId: string | undefined, rawToken: string | undefined) => {
-    const accountId = cleanEnv(rawId);
-    const apiToken = cleanEnv(rawToken);
+    const accountId = normalizeCloudflareAccountId(rawId);
+    const apiToken = normalizeCloudflareToken(rawToken);
     if (!SAFE_CF_ACCOUNT_REGEX.test(accountId) || apiToken.length < 16) return;
     if (seen.has(accountId)) return;
     seen.add(accountId);
     pool.push({ accountId, apiToken });
   };
-  tryPush(process.env.CLOUDFLARE_ACCOUNT_ID, process.env.CLOUDFLARE_API_TOKEN);
+  tryPush(
+    process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT,
+    process.env.CLOUDFLARE_API_TOKEN ||
+      process.env.CF_API_TOKEN ||
+      process.env.CLOUDFLARE_AI_TOKEN ||
+      process.env.CLOUDFLARE_API_KEY,
+  );
   for (let i = 2; i <= 10; i++) {
-    tryPush(process.env[`CLOUDFLARE_ACCOUNT_ID_${i}`], process.env[`CLOUDFLARE_API_TOKEN_${i}`]);
+    tryPush(
+      process.env[`CLOUDFLARE_ACCOUNT_ID_${i}`] || process.env[`CF_ACCOUNT_ID_${i}`],
+      process.env[`CLOUDFLARE_API_TOKEN_${i}`] || process.env[`CF_API_TOKEN_${i}`],
+    );
   }
   return pool;
 }
@@ -723,7 +748,7 @@ export async function generateOrEditImage(params: {
   if (!cf.configured) {
     throw new ImageServiceError(
       'CF_NOT_CONFIGURED',
-      'Генерация изображений пока не подключена: на сервере не указаны ключи Cloudflare Workers AI. После добавления CLOUDFLARE_ACCOUNT_ID и CLOUDFLARE_API_TOKEN изображения начнут создаваться прямо в чате.',
+      'На этом сервере ещё не видны ключи Cloudflare Workers AI (CLOUDFLARE_ACCOUNT_ID и CLOUDFLARE_API_TOKEN). Проверьте их в Secrets и обновите опубликованную версию приложения (Publish), если вы открыли публичную ссылку.',
     );
   }
 
