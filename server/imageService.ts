@@ -186,6 +186,42 @@ export function mightBeImageRequest(
   return false;
 }
 
+const EXPLICIT_IMAGE_COMMAND_REGEX =
+  /(?:^\s*(?:нарисуй|изобрази|сгенерируй|сгенеруй|сфотографируй|сфоткай|\bdraw\b|\bpaint\b|\billustrate\b)|(?:сделай|создай|сгенерируй|сгенеруй|нарисуй|покажи)\s+(?:мне\s+)?(?:нов\w+\s+|реалистичн\w+\s+|красив\w+\s+|крут\w+\s+|больш\w+\s+|прост\w+\s+|смешн\w+\s+|прикольн\w+\s+|мил\w+\s+|классн\w+\s+){0,3}(?:картинк|изображен|фото|фотк|рисун|арт|логотип|постер|обложк|обои|аватар|иллюстрац|баннер|эскиз|открытк|иконк|стикер|портрет|мем)|\b(?:generate|create|make|draw)\s+(?:me\s+)?(?:a|an|some)\s+(?:\w+\s+){0,2}(?:image|picture|photo|illustration|artwork|logo|wallpaper|poster|avatar|icon|sticker|portrait)\b)/i;
+
+function isExplicitImageGenerationCommand(userText: string): boolean {
+  const clean = (userText || '').trim();
+  if (clean.length < 5) return false;
+  if (PURE_META_QUESTION_REGEX.test(clean)) return false;
+  if (/(?:напиши\s+код|html\s+и\s+css|word\s+документ|docx|pdf|excel|pptx|презентаци|таблиц)/i.test(clean)) {
+    return false;
+  }
+  return EXPLICIT_IMAGE_COMMAND_REGEX.test(clean);
+}
+
+function buildDeterministicImageIntent(userText: string): DetectedImageIntent {
+  const clean = (userText || '').trim();
+  const stripped = clean
+    .replace(
+      /^(?:пожалуйста[,\s]+)?(?:сделай|создай|сгенерируй|сгенеруй|нарисуй|изобрази|сфотографируй|сфоткай|покажи|draw|paint|generate|create|make)\s+(?:мне\s+)?(?:(?:картинк\w*|изображени\w*|фото\w*|фотк\w*|рисун\w*|арт|логотип|постер|обложк\w*|обои|аватар|иллюстраци\w*|баннер|эскиз|открытк\w*|иконк\w*|стикер|портрет|мем|an?\s+image|a\s+picture|a\s+photo)\s*(?:с|со|из|про|для|of|with)?\s*)?/i,
+      '',
+    )
+    .trim();
+  const coreSubject = (stripped.length >= 2 ? stripped : clean).slice(0, 320);
+  const styleMode = inferStyleModeFromText(clean);
+  const summaryBase = coreSubject.slice(0, 48).trim();
+  return {
+    intent: 'generate',
+    styleMode,
+    promptEn: coreSubject,
+    summaryRu: summaryBase ? summaryBase[0].toUpperCase() + summaryBase.slice(1) : 'Изображение по запросу',
+    replyRu: 'Готово! Вот ваше изображение.',
+    aspectRatio: '1:1',
+    targetImageId: null,
+    classifierUsed: 'gemini',
+  };
+}
+
 const VALID_ASPECT_RATIOS = new Set<ImageAspectRatio>(['1:1', '16:9', '9:16', '4:3', '3:4']);
 const VALID_STYLE_MODES = new Set<ImageStyleMode>(['photo', 'artistic', 'logo']);
 
@@ -319,7 +355,8 @@ function buildClassifierPrompt(
 ): { system: string; user: string } {
   const recentHistory = historyMessages
     .slice(-4)
-    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 220)}`)
+    .filter((m) => !/dalle\.text2im|"action_input"/i.test(m.content))
+    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 180)}`)
     .join('\n');
 
   const prevImgSummary =
@@ -356,11 +393,11 @@ function buildClassifierPrompt(
     '  * "photo": for photos, portraits, people, animals, cars, nature, interiors, food, street scenes, product photography, or any realistic scene (DEFAULT if style is not explicitly artistic/logo).',
     '  * "logo": for logos, emblems, app icons, brand marks.',
     '  * "artistic": ONLY when the user explicitly requests anime, cartoon, watercolor, oil painting, sketch, comic, vector, pixel art, or 3D render.',
-    '- For "promptEn":',
-    '  * When styleMode is "photo", write it like a real unedited everyday documentary photograph captured on a real camera: describe the concrete real-world subject, natural unposed body language, ordinary real clothing creases, authentic skin texture (pores, slight asymmetry, stray hairs, natural matte sheen — never airbrushed), realistic lived-in surroundings (small ordinary objects, minor wear/scuffs, natural depth), and physically accurate real-world lighting (ordinary window light, overcast daylight, natural indoor bulbs — avoid fake orange-teal cinematic glow unless the user explicitly asked for sunset/cinematic). NEVER use buzzwords like "hyperrealistic", "photorealistic", "8k", "masterpiece", "cinematic", "volumetric rays", "octane render", or "unreal engine".',
+    '- For "promptEn": concise 25–55 word English prompt:',
+    '  * When styleMode is "photo", describe a real unedited everyday photograph: concrete subject, natural unposed look, real textures and lighting. NEVER use buzzwords like "hyperrealistic", "8k", "masterpiece", "cinematic", "octane render", or "unreal engine".',
     '  * When styleMode is "logo" or "artistic", cleanly describe the exact requested visual style.',
     '  * For "edit", preserve the exact subject, face, clothing, pose, and framing of the previous image and clearly describe only the requested change.',
-    '- For "summaryRu": short natural Russian title (3–7 words).',
+    '- For "summaryRu": short natural Russian title (2–6 words).',
     '- For "replyRu": 1 short, natural Russian sentence introducing the result.',
     '- For "aspectRatio": one of "1:1", "16:9", "9:16", "4:3", "3:4".',
     '- Respond ONLY with a valid JSON object matching:',
@@ -404,12 +441,14 @@ export async function detectImageIntent(params: {
     params.hasAttachedImage,
   );
 
+  const isExplicit = isExplicitImageGenerationCommand(params.userText);
+
   // 1) Try connected Groq API first when configured
   const groq = getGroqConfig();
   if (groq.configured) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3500);
+      const timeout = setTimeout(() => controller.abort(), 2500);
       const onParentAbort = () => controller.abort();
       params.signal?.addEventListener('abort', onParentAbort, { once: true });
 
@@ -423,7 +462,7 @@ export async function detectImageIntent(params: {
           body: JSON.stringify({
             model: groq.model,
             temperature: 0,
-            max_tokens: 650,
+            max_tokens: 360,
             response_format: { type: 'json_object' },
             messages: [
               { role: 'system', content: system },
@@ -448,14 +487,16 @@ export async function detectImageIntent(params: {
           if (parsed) {
             return parsed;
           }
-          // If Groq explicitly returned intent:"none" (valid JSON), respect it immediately
-          try {
-            const rawJson = JSON.parse(text.trim()) as { intent?: unknown };
-            if (typeof rawJson?.intent === 'string' && rawJson.intent.trim().toLowerCase() === 'none') {
-              return null;
+          // Only trust intent:"none" from Groq when the message is NOT an unmistakable explicit command
+          if (!isExplicit) {
+            try {
+              const rawJson = JSON.parse(text.trim()) as { intent?: unknown };
+              if (typeof rawJson?.intent === 'string' && rawJson.intent.trim().toLowerCase() === 'none') {
+                return null;
+              }
+            } catch {
+              // Invalid/truncated JSON — fall through to Gemini fast classifier
             }
-          } catch {
-            // Invalid/truncated JSON — fall through to Gemini fast classifier
           }
         }
       } finally {
@@ -468,10 +509,10 @@ export async function detectImageIntent(params: {
     }
   }
 
-  // 2) Seamless fast Gemini classifier fallback when Groq isn't configured yet or returned malformed JSON
+  // 2) Seamless fast Gemini classifier fallback when Groq isn't configured, failed, or missed an explicit command
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
+    const timeout = setTimeout(() => controller.abort(), 2800);
     const onParentAbort = () => controller.abort();
     params.signal?.addEventListener('abort', onParentAbort, { once: true });
 
@@ -481,26 +522,31 @@ export async function detectImageIntent(params: {
         contents: [{ role: 'user', parts: [{ text: `${system}\n\n${user}` }] }],
         config: {
           temperature: 0,
-          maxOutputTokens: 650,
+          maxOutputTokens: 360,
           responseMimeType: 'application/json',
           abortSignal: controller.signal,
         },
       });
       const text = response.text || '';
-      return parseClassifierJson(
+      const parsedGemini = parseClassifierJson(
         text,
         params.userText,
         params.previousImages,
         params.hasAttachedImage,
         'gemini',
       );
+      if (parsedGemini) {
+        return parsedGemini;
+      }
     } finally {
       clearTimeout(timeout);
       params.signal?.removeEventListener('abort', onParentAbort);
     }
   } catch {
-    return null;
+    // Fall through to deterministic safety net for explicit commands
   }
+
+  return isExplicit ? buildDeterministicImageIntent(params.userText) : null;
 }
 
 function getDimensionsForAspect(ratio: ImageAspectRatio): { width: number; height: number } {

@@ -4356,6 +4356,7 @@ async function startServer(): Promise<void> {
         : '',
       `(Справочно: текущая дата и время в Москве — ${nowLabel}. Не озвучивай дату и время без повода, если об этом не спрашивали.)`,
       'Если в системном контексте переданы актуальные данные, используй их незаметно как часть обычного ответа. Никогда не добавляй блоки «Источники», «Найдено в интернете», списки сайтов или ссылки, если пользователь сам их не попросил.',
+      'КРИТИЧЕСКИ ВАЖНО: никогда не выводи в текстовом ответе фейковые JSON-команды вызова инструментов вроде {"action":"dalle.text2im","action_input":...} или служебные поля "thought". Отвечай только обычным понятным текстом на языке пользователя.',
       memoryLines.length > 0
         ? `Долговременная память о пользователе (сохранено из прошлых бесед):\n${memoryLines.join('\n')}\nУчитывай эти факты естественно и ненавязчиво (например, знай имя, предпочтения и контекст пользователя). Если пользователь спрашивает, как его зовут или что ты о нём помнишь — опирайся на эти факты.`
         : '',
@@ -4659,10 +4660,12 @@ async function startServer(): Promise<void> {
         }
       }
 
-      const historyContents = historySlice.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content.length > 1200 ? m.content.slice(0, 1200) : m.content }],
-      }));
+      const historyContents = historySlice
+        .filter((m) => !(m.role === 'assistant' && /dalle\.text2im|"action_input"/i.test(m.content)))
+        .map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content.length > 1200 ? m.content.slice(0, 1200) : m.content }],
+        }));
 
       const contents = [
         ...historyContents,
